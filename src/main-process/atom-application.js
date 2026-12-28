@@ -261,6 +261,34 @@ ipcMain.handle('openPath', async (_, filePath) => {
   }
 });
 
+// Electron 35 changed `shell.beep` on Linux to call `gdk_display_beep`
+// through a stub that is never initialized, so it segfaults in any process
+// (electron/electron#49436). It's fixed by electron/electron#49680, which
+// only reached 40.x and later. Until then, do what Electron did before 35:
+// write BEL to the system console, or failing that, to our controlling
+// terminal. Either may be missing or unwritable (no terminal, not root); a
+// beep isn't worth reporting an error over.
+//
+// TODO: Remove the Linux branch once we're on a fixed Electron, and confirm
+// that the `::beep()` specs pass on Linux.
+function beepOnLinux() {
+  fs.appendFile('/dev/console', '\x07', error => {
+    if (error) fs.appendFile('/dev/tty', '\x07', () => {});
+  });
+}
+
+// Renderers send this message instead of calling `shell.beep` themselves:
+// even on a fixed Electron, a renderer can't call `gdk_display_beep`, since
+// GTK is only initialized in the main process. It's fire-and-forget, since
+// there's nothing to report back.
+ipcMain.on('beep', () => {
+  if (process.platform === 'linux') {
+    beepOnLinux();
+  } else {
+    shell.beep();
+  }
+});
+
 ipcMain.handle('openExternal', async (_, url) => {
   try {
     let result = await withShellTimeout(
@@ -1131,10 +1159,15 @@ module.exports = class AtomApplication extends EventEmitter {
         // On Linux, `window.show()` is enough to make the new window
         // frontmost, at least on X11. (TODO: Investigate Wayland behavior.)
         //
-        // On both Windows and macOS (despite their varying window management
-        // models!) we must also call `app.focus()` to ensure the frontmost
+        // On Windows, `app.focus()` would focus the oldest visible window
+        // rather than this one (see `openPaths`), so focus this window
+        // directly.
+        //
+        // On macOS we must also call `app.focus()` to ensure the frontmost
         // Pulsar window is brought above windows from other applications.
-        if (process.platform !== 'linux') {
+        if (process.platform === 'win32') {
+          window.focus();
+        } else if (process.platform === 'darwin') {
           app.focus({ steal: true });
         }
       })
@@ -1527,16 +1560,22 @@ module.exports = class AtomApplication extends EventEmitter {
       if (!preserveFocus) {
         if (openedWindow.isMinimized()) {
           openedWindow.restore();
+          // `restore()` isn't guaranteed to activate the window on Windows.
+          if (process.platform === 'win32') openedWindow.focus();
         } else {
           openedWindow.focus();
         }
-        // On Linux, `window.show()` is enough to make the existing window
+        // On Linux, `window.focus()` is enough to make the existing window
         // frontmost, at least on X11. (TODO: Investigate Wayland behavior.)
         //
-        // On both Windows and macOS (despite their varying window management
-        // models!) we must also call `app.focus()` to ensure the frontmost
+        // On Windows, it's also enough, thanks to the single-instance-lock
+        // workaround in `start.js` that lets us take the foreground. We must
+        // _not_ call `app.focus()` there: on Windows it simply focuses the
+        // oldest visible window, which may not be the one we just chose.
+        //
+        // On macOS we must also call `app.focus()` to ensure the frontmost
         // Pulsar window is brought above windows from other applications.
-        if (process.platform !== 'linux') {
+        if (process.platform === 'darwin') {
           app.focus({ steal: true });
         }
       }

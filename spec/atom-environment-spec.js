@@ -2,6 +2,8 @@ const { conditionPromise } = require('./helpers/async-spec-helpers');
 const fs = require('fs');
 const path = require('path');
 const temp = require('temp').track();
+const { Emitter } = require('event-kit');
+const { ipcRenderer } = require('electron');
 const AtomEnvironment = require('../src/atom-environment');
 const { timeoutPromise: wait } = require('./helpers/async-spec-helpers');
 
@@ -149,6 +151,35 @@ describe('AtomEnvironment', () => {
         });
       });
     });
+
+    describe('when an event listener throws', () => {
+      let disposable;
+      beforeEach(() => {
+        // This handler is skipped in spec mode, so we have to call it manually
+        // for these tests.
+        disposable = atom.installEventHandlerExceptionHandler();
+      });
+      // The handler list is static on `Emitter`; leaking it would change
+      // `emit` behavior for every later spec.
+      afterEach(() => disposable.dispose());
+
+      it('still calls later listeners and reports the error', () => {
+        const emitter = new Emitter();
+        const error = new Error('Test of listener failure');
+        const didThrowSpy = jasmine.createSpy('didThrow');
+        const laterListener = jasmine.createSpy('laterListener');
+
+        atom.onDidThrowError(didThrowSpy);
+        emitter.on('foo', () => { throw error; });
+        emitter.on('foo', laterListener);
+
+        expect(() => emitter.emit('foo', 42)).not.toThrow();
+        expect(laterListener).toHaveBeenCalledWith(42);
+        expect(didThrowSpy).toHaveBeenCalled();
+        expect(didThrowSpy.calls.mostRecent().args[0].originalError).toBe(error);
+      });
+    });
+
   });
 
   describe('.assert(condition, message, callback)', () => {
@@ -218,13 +249,26 @@ describe('AtomEnvironment', () => {
 
       const [dir1, dir2] = [temp.mkdirSync('dir1-'), temp.mkdirSync('dir2-')];
 
-      let stateKey = await atom.getStateKey([dir1, dir2]);
+      let stateKey = await atom.getWindowStateKey([dir1, dir2]);
       expect(stateKey).toEqual(
-        await atom.getStateKey([dir1, dir2], { pathsOnly: true })
+        await atom.getAdoptableStateKey([dir1, dir2])
       );
       expect(stateKey).toEqual(
-        await atom.getStateKey([dir2, dir1], { pathsOnly: true })
+        await atom.getAdoptableStateKey([dir2, dir1])
       );
+    });
+
+    // Packages (e.g., `project-plus`) call this synchronously and use the
+    // result as a stable identifier for a set of paths.
+    it('synchronously returns a deterministic key from `getStateKey`', () => {
+      const [dir1, dir2] = [temp.mkdirSync('dir1-'), temp.mkdirSync('dir2-')];
+
+      let stateKey = atom.getStateKey([dir1, dir2]);
+      expect(typeof stateKey).toBe('string');
+      expect(stateKey).toMatch(/^editor-[0-9a-f]{40}$/);
+      expect(atom.getStateKey([dir2, dir1])).toBe(stateKey);
+      expect(atom.getStateKey([])).toBeNull();
+      expect(atom.getStateKey(null)).toBeNull();
     });
 
     it('saves state when the CPU is idle after a keydown or mousedown event', async () => {
@@ -443,12 +487,14 @@ describe('AtomEnvironment', () => {
       const state = Symbol('savedState');
 
       beforeEach(() => {
-        spyOn(atom, 'getStateKey').and.callFake(dirs => dirs.join(':'));
-        spyOn(atom, 'loadState').and.callFake((key) => key === __dirname ? state : null);
-        spyOn(atom, 'attemptRestoreProjectStateForPaths');
+        // Stub this first: if any later setup throws, the spec would otherwise
+        // call the real `pickFolder` and open a native dialog.
         spyOn(atom, 'pickFolder').and.callFake(callback =>
           callback([__dirname])
         );
+        spyOn(atom, 'getAdoptableStateKey').and.callFake(dirs => Promise.resolve(dirs.join(':')));
+        spyOn(atom, 'loadState').and.callFake((key) => key === __dirname ? state : null);
+        spyOn(atom, 'attemptRestoreProjectStateForPaths');
         atom.project.setPaths([]);
       });
 
@@ -874,7 +920,7 @@ describe('AtomEnvironment', () => {
       const state = Symbol('savedState');
 
       beforeEach(() => {
-        spyOn(atom, 'getStateKey').and.callFake(dirs => dirs.join(':'));
+        spyOn(atom, 'getAdoptableStateKey').and.callFake(dirs => Promise.resolve(dirs.join(':')));
         spyOn(atom, 'loadState').and.callFake(function (key) {
           if (key === __dirname) {
             return Promise.resolve(state);
@@ -1037,6 +1083,38 @@ describe('AtomEnvironment', () => {
       expect(error).toEqual(jasmine.any(Error));
       expect(error?.message).toBeTruthy();
       expect(error?.code).toBe('ENOENT');
+    });
+  });
+
+  describe('::beep()', () => {
+    // We can't hear the beep. But since Electron 35, calling `shell.beep` from
+    // a renderer process segfaults it on Linux, so we really do beep here: if
+    // beeping regresses, these specs crash the renderer rather than pass.
+
+    it('beeps when `core.audioBeep` is enabled', async () => {
+      atom.config.set('core.audioBeep', true);
+      spyOn(atom.applicationDelegate, 'playBeepSound').and.callThrough();
+      const didBeep = jasmine.createSpy('did-beep');
+      atom.onDidBeep(didBeep);
+
+      atom.beep();
+      expect(atom.applicationDelegate.playBeepSound).toHaveBeenCalled();
+      expect(didBeep).toHaveBeenCalled();
+
+      // The beep itself happens in the main process. Make a round trip there
+      // so that it has run before this spec finishes.
+      await ipcRenderer.invoke('getScrollbarStyle');
+    });
+
+    it('emits `did-beep` without making a sound when `core.audioBeep` is disabled', () => {
+      atom.config.set('core.audioBeep', false);
+      spyOn(atom.applicationDelegate, 'playBeepSound');
+      const didBeep = jasmine.createSpy('did-beep');
+      atom.onDidBeep(didBeep);
+
+      atom.beep();
+      expect(atom.applicationDelegate.playBeepSound).not.toHaveBeenCalled();
+      expect(didBeep).toHaveBeenCalled();
     });
   });
 });

@@ -10,6 +10,7 @@ const fs = require('fs-plus');
 const { mapSourcePosition } = require('@atom/source-map-support');
 const semver = require("semver");
 const WindowEventHandler = require('./window-event-handler');
+const { getIdealStateKey } = require('./state-key');
 const StateStore = require('./state-store');
 const registerDefaultCommands = require('./register-default-commands');
 const { updateProcessEnv } = require('./update-process-env');
@@ -55,12 +56,6 @@ const stat = util.promisify(fs.stat);
 
 let nextId = 0;
 
-/**
- * @class AtomEnvironment
- * @classdesc Pulsar global for dealing with packages, themes, menus, and the window.
- *
- * An instance of this class is always available as the `atom` global.
- */
 // Error messages that should not cause the dev tools to open. These are
 // Chromium notifications that arrive through `window.onerror` despite not
 // indicating a fault; see `installUncaughtErrorHandler`.
@@ -78,6 +73,10 @@ const IGNORED_ERROR_MESSAGES = [
   /ResizeObserver loop limit exceeded/
 ];
 
+// Essential: Pulsar global for dealing with packages, themes, menus, and the
+// window.
+//
+// An instance of this class is always available as the `atom` global.
 class AtomEnvironment {
 
   constructor(params = {}) {
@@ -361,6 +360,13 @@ class AtomEnvironment {
     this.keymaps.subscribeToFileReadFailure();
 
     this.installUncaughtErrorHandler();
+    if (!this.inSpecMode()) {
+      // Don't add this exception handler in spec mode because it'll get in the
+      // way of specs that assert on raised exceptions. In production, those
+      // exceptions will still be reported even though a `try/catch` won't
+      // intercept them.
+      this.disposables.add(this.installEventHandlerExceptionHandler());
+    }
     this.attachSaveStateListeners();
     this.windowEventHandler.initialize(this.window, this.document);
 
@@ -1027,6 +1033,7 @@ class AtomEnvironment {
           'window:environment:start-editor-window:display-window'
         );
         await this.displayWindow();
+        performance.mark('window-shown');
       }
       this.commandInstaller.installAtomCommand(false, error => {
         if (error) console.warn(error.message);
@@ -1282,6 +1289,23 @@ class AtomEnvironment {
     };
   }
 
+  installEventHandlerExceptionHandler() {
+    // `event-kit` allows us to define one global error handler for exceptions
+    // thrown inside callback functions.
+    return Emitter.onEventHandlerException((error) => {
+      // `reportError` is somewhat new and is designed exactly for this
+      // purpose: to surface errors that arise in callbacks and let them be
+      // treated identically to uncaught exceptions, but without _actually_
+      // being uncaught exceptions that interfere with other callbacks.
+      //
+      // These errors will still show up in the console (and still trigger
+      // display of the console if the user is in dev mode). It'll also trigger
+      // an error notification with a "report this issue" button. So it's
+      // exactly what we need.
+      this.window.reportError(error);
+    });
+  }
+
   uninstallUncaughtErrorHandler() {
     this.window.onerror = this.previousWindowErrorHandler;
   }
@@ -1466,7 +1490,7 @@ class AtomEnvironment {
   }
 
   async addToProject(projectPaths) {
-    let stateKeyForNewProjectPaths = await this.getStateKey(projectPaths, { pathsOnly: true });
+    let stateKeyForNewProjectPaths = await this.getAdoptableStateKey(projectPaths);
     const state = await this.loadState(stateKeyForNewProjectPaths);
     // When this is an “empty” project, adding one or more paths could lead the
     // window to offer to “adopt” any state that existed for those paths.
@@ -1558,7 +1582,7 @@ or use Pane::saveItemAs for programmatic saving.`);
     if (this.enablePersistence && this.project) {
       const state = this.serialize(options);
       if (!storageKey)
-        storageKey = await this.getStateKey(this.project && this.project.getPaths());
+        storageKey = await this.getWindowStateKey(this.project && this.project.getPaths());
       if (storageKey) {
         await this.stateStore.save(storageKey, state);
       } else {
@@ -1570,7 +1594,7 @@ or use Pane::saveItemAs for programmatic saving.`);
   async loadState(stateKey) {
     if (this.enablePersistence) {
       if (!stateKey)
-        stateKey = await this.getStateKey(this.getLoadSettings().initialProjectRoots);
+        stateKey = await this.getWindowStateKey(this.getLoadSettings().initialProjectRoots);
       if (stateKey) {
         return await this.stateStore.load(stateKey);
       } else {
@@ -1644,8 +1668,36 @@ or use Pane::saveItemAs for programmatic saving.`);
     }
   }
 
-  async getStateKey(paths, options = {}) {
-    return this.applicationDelegate.getStateKey(paths, options);
+  // Returns the deterministic state key for a given set of project paths: a
+  // hash of the sorted paths, or `null` if there are none.
+  //
+  // This is synchronous and does not consult other windows, so two windows
+  // with identical project roots get the same answer here. It is _not_ what we
+  // use internally to store window state — see `getWindowStateKey` and
+  // `getAdoptableStateKey` for that. It survives because packages (e.g.,
+  // `project-plus`) rely on it as a stable identifier for a set of paths.
+  //
+  // This is not part of the public API and may change in the future. If you
+  // want a stable identifier for a set of paths, we suggest taking the project
+  // roots, sorting them, and joining them into a single string.
+  getStateKey(paths) {
+    return getIdealStateKey(paths);
+  }
+
+  // Returns the key under which this window's state is stored. Usually this is
+  // identical to `getStateKey(paths)`, but if another window already holds
+  // that key, this window is assigned a random one instead. Once assigned, a
+  // window keeps its key for its lifetime.
+  async getWindowStateKey(paths) {
+    return this.applicationDelegate.getStateKey(paths);
+  }
+
+  // Returns the state key that a window with the given project paths would
+  // use, for the purpose of “adopting” an orphaned state — but only if no live
+  // window currently holds it. Returns `null` if the paths are empty or the
+  // key is taken; either way, there is nothing to adopt.
+  async getAdoptableStateKey(paths) {
+    return this.applicationDelegate.getStateKey(paths, { pathsOnly: true });
   }
 
   getConfigDirPath() {
@@ -1793,7 +1845,7 @@ or use Pane::saveItemAs for programmatic saving.`);
         missingFolders.map(location => location.pathToOpen)
       );
       const state = await this.loadState(
-        await this.getStateKey(Array.from(foldersForStateKey), { pathsOnly: true })
+        await this.getAdoptableStateKey(Array.from(foldersForStateKey))
       );
 
       // only restore state if this is the first path added to the project

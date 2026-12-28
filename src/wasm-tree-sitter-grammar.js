@@ -7,7 +7,17 @@ const { CompositeDisposable, Disposable, Emitter } = require('event-kit');
 const { File } = require('@pulsar-edit/pathwatcher');
 const { normalizeDelimiters } = require('./comment-utils.js');
 
-const parserInitPromise = Parser.init();
+const TREE_SITTER_MODULE = {
+  // This call to `readFileSync` is roughly equivalent to what Emscripten was
+  // doing before. We do it here so that we don't have to rely on Emscripten's
+  // platform detection; Electron should be treated like Node, but it ends up
+  // being treated like a browser.
+  wasmBinary: fs.readFileSync(
+    path.join(__dirname, '..', 'vendor', 'web-tree-sitter', 'web-tree-sitter.wasm')
+  )
+};
+
+const parserInitPromise = Parser.init(TREE_SITTER_MODULE);
 
 function isPosition(obj) {
   return ('row' in obj && 'column' in obj);
@@ -64,7 +74,7 @@ function wrapQueryCaptures(QueryPrototype) {
 wrapQueryCaptures(Query.prototype);
 
 // Extended: This class holds an instance of a Tree-sitter grammar.
-module.exports = class WASMTreeSitterGrammar {
+class WASMTreeSitterGrammar {
 
   // Cache each `Language` instance at its own path.
   static LANGUAGE_CACHE = new Map();
@@ -86,7 +96,9 @@ module.exports = class WASMTreeSitterGrammar {
     if (this.LANGUAGE_CACHE.has(grammarPath)) {
       return this.LANGUAGE_CACHE.get(grammarPath);
     }
-    let language = await Language.load(grammarPath);
+    let language = await Language.load(
+      upgradeLegacyDylinkSection(await fs.promises.readFile(grammarPath))
+    );
     this.LANGUAGE_CACHE.set(grammarPath, language);
     return language;
   }
@@ -133,6 +145,12 @@ module.exports = class WASMTreeSitterGrammar {
 
     this.shouldObserveQueryFiles = atom.inDevMode() && !atom.inSpecMode();
     this.getLanguage();
+
+    // A single query built from all injection points; see
+    // `getInjectionsQuery`. Rebuilt lazily whenever injection points change.
+    this._injectionsQuery = null;
+    this._injectionPointsByCaptureName = null;
+    this._injectionsQueryDirty = true;
 
     for (const injectionPoint of params.injectionPoints ?? []) {
       this.addInjectionPoint(injectionPoint);
@@ -513,6 +531,10 @@ module.exports = class WASMTreeSitterGrammar {
       value.delete();
     }
     this.queryCache.clear();
+    this._injectionsQuery?.delete();
+    this._injectionsQuery = null;
+    this._injectionPointsByCaptureName = null;
+    this._injectionsQueryDirty = true;
     this._language = null;
   }
 
@@ -581,6 +603,16 @@ module.exports = class WASMTreeSitterGrammar {
   //     scope name altogether. Set this to a function if the scope name to be
   //     applied varies based on the grammar; the function will be called with
   //     a grammar instance as its only argument.
+  //   * `query` (optional) A {String} containing a Tree-sitter query pattern
+  //     that narrows down which nodes are considered for this injection. The
+  //     pattern must capture the candidate node as `@injection`; that node is
+  //     what gets passed to `language` and `content`. Other captures may be
+  //     used for predicates. Only built-in predicates (`#eq?`, `#match?`,
+  //     `#any-of?`, and their negations) are supported. This is strongly
+  //     recommended if your `language` or `content` callback does further
+  //     winnowing; it's much faster to do that work on the native side when it
+  //     can be expressed as a Tree-sitter query. If the query is invalid, a
+  //     warning is logged and `type` is used instead.
   //
   addInjectionPoint(injectionPoint) {
     let { type } = injectionPoint;
@@ -589,6 +621,7 @@ module.exports = class WASMTreeSitterGrammar {
       injectionPoints = this.injectionPointsByType[type] = [];
     }
     injectionPoints.push(injectionPoint);
+    this._injectionsQueryDirty = true;
     this.emitter.emit('did-add-injection-point', injectionPoint);
   }
 
@@ -601,7 +634,84 @@ module.exports = class WASMTreeSitterGrammar {
         delete this.injectionPointsByType[injectionPoint.type];
       }
     }
+    this._injectionsQueryDirty = true;
     this.emitter.emit('did-remove-injection-point', injectionPoint);
+  }
+
+  getInjectionsQuery() {
+    if (!this._injectionsQueryDirty) return this._injectionsQuery;
+
+    // Can't build anything until the language loads. Stay dirty so we try
+    // again next time.
+    let language = this._language;
+    if (!language) return null;
+
+    this._injectionsQuery?.delete();
+    this._injectionsQuery = null;
+    this._injectionPointsByCaptureName = null;
+
+    try {
+      let points = Object.values(this.injectionPointsByType).flat();
+      if (points.some(point => point.query)) {
+        let patterns = [];
+        let pointsByName = new Map();
+        for (let [n, point] of points.entries()) {
+          let name = `injection.${n}`;
+          let pattern = null;
+          if (point.query) {
+            pattern = this._patternForInjectionQuery(point, name, language);
+          }
+          // Either there was no `query`, or it was invalid; fall back to type.
+          pattern ??= this._patternForInjectionType(point.type, name, language);
+          if (!pattern) continue;
+          patterns.push(pattern);
+          pointsByName.set(name, point);
+        }
+        this._injectionsQuery = new Query(language, patterns.join('\n'));
+        this._injectionPointsByCaptureName = pointsByName;
+      }
+    } catch (err) {
+      // Fall back to `descendantsOfType` until injection points change again,
+      // rather than retrying (and failing) on every call.
+      console.error(`Failed to build injections query for ${this.scopeName}:`, err);
+      this._injectionsQuery = null;
+      this._injectionPointsByCaptureName = null;
+    }
+
+    this._injectionsQueryDirty = false;
+    return this._injectionsQuery;
+  }
+
+  getInjectionPointForCaptureName(name) {
+    return this._injectionPointsByCaptureName?.get(name) ?? null;
+  }
+
+  _patternForInjectionQuery(point, name, language) {
+    if (!/@injection\b/.test(point.query)) {
+      console.warn(`Injection point query for ${this.scopeName} must contain an @injection capture; falling back to type "${point.type}".`);
+      return null;
+    }
+    let pattern = point.query.replace(/@injection\b/g, `@${name}`);
+    try {
+      // Compile alone first so one bad pattern can't break the whole query.
+      new Query(language, pattern).delete();
+      return pattern;
+    } catch (err) {
+      console.warn(`Invalid injection point query for ${this.scopeName}; falling back to type "${point.type}":`, err);
+      return null;
+    }
+  }
+
+  // Produces the query equivalent of what `descendantsOfType` would have
+  // matched for this type. Returns `null` for types the language doesn't
+  // have, which `descendantsOfType` silently ignores.
+  _patternForInjectionType(type, name, language) {
+    if (language.idForNodeType(type, true)) {
+      return `(${type}) @${name}`;
+    } else if (language.idForNodeType(type, false)) {
+      return `${JSON.stringify(type)} @${name}`;
+    }
+    return null;
   }
 
   inspect() {
@@ -634,10 +744,70 @@ module.exports = class WASMTreeSitterGrammar {
   /* eslint-enable no-unused-vars */
 }
 
+WASMTreeSitterGrammar.TREE_SITTER_MODULE = TREE_SITTER_MODULE;
+
+module.exports = WASMTreeSitterGrammar;
+
 function buildRegex(value) {
   // Allow multiple alternatives to be specified via an array, for
   // readability of the grammar file
   if (Array.isArray(value)) value = value.map(_ => `(${_})`).join('|');
   if (typeof value === 'string') return new RegExp(value);
   return null;
+}
+
+// Grammars built with older Emscripten use a legacy `dylink` custom section
+// that newer Emscripten loaders refuse. Rewrite it as an equivalent `dylink.0`
+// section so these grammars keep working without needing to be rebuilt.
+function upgradeLegacyDylinkSection(buffer) {
+  // The dylink section must be the first section, right after the 8-byte
+  // header, and is a custom section (id 0).
+  if (buffer[8] !== 0) return buffer;
+  let offset = 9;
+  const readLEB = () => {
+    let result = 0, shift = 0, byte;
+    do {
+      byte = buffer[offset++];
+      result |= (byte & 0x7f) << shift;
+      shift += 7;
+    } while (byte & 0x80);
+    return result >>> 0;
+  };
+  const encodeLEB = (n) => {
+    const out = [];
+    do {
+      let byte = n & 0x7f;
+      n >>>= 7;
+      if (n) byte |= 0x80;
+      out.push(byte);
+    } while (n);
+    return Buffer.from(out);
+  };
+
+  const sectionSize = readLEB();
+  const sectionEnd = offset + sectionSize;
+  const nameLength = readLEB();
+  const name = buffer.toString('latin1', offset, offset + nameLength);
+  offset += nameLength;
+  if (name !== 'dylink') return buffer;
+
+  // memorySize, memoryAlign, tableSize, tableAlign
+  const memInfoStart = offset;
+  for (let i = 0; i < 4; i++) readLEB();
+  const memInfo = buffer.subarray(memInfoStart, offset);
+  // Needed-libraries count plus strings; same encoding in both formats.
+  const needed = buffer.subarray(offset, sectionEnd);
+
+  const newName = Buffer.from('dylink.0', 'latin1');
+  const content = Buffer.concat([
+    encodeLEB(newName.length), newName,
+    Buffer.from([1]), encodeLEB(memInfo.length), memInfo,  // WASM_DYLINK_MEM_INFO
+    Buffer.from([2]), encodeLEB(needed.length), needed,    // WASM_DYLINK_NEEDED
+  ]);
+
+  return Buffer.concat([
+    buffer.subarray(0, 8),
+    Buffer.from([0]), encodeLEB(content.length), content,
+    buffer.subarray(sectionEnd),
+  ]);
 }

@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const dedent = require('dedent');
 const TextBuffer = require('@pulsar-edit/text-buffer');
-const { Point } = TextBuffer;
+const { Point, Range } = TextBuffer;
 const CSON = require('season');
 const TextEditor = require('../src/text-editor');
 const WASMTreeSitterGrammar = require('../src/wasm-tree-sitter-grammar');
@@ -1635,6 +1635,315 @@ describe('WASMTreeSitterLanguageMode', () => {
         buffer.setLanguageMode(languageMode);
         await promise;
       });
+
+      it('only offers nodes that match an injection point’s query', async () => {
+        jasmine.useRealClock();
+        let language = jasmine.createSpy('language').and.returnValue('html');
+        jsGrammar.addInjectionPoint({
+          ...HTML_TEMPLATE_LITERAL_INJECTION_POINT,
+          query: `(call_expression arguments: (template_string)) @injection`,
+          language
+        });
+        atom.grammars.addGrammar(jsGrammar);
+        atom.grammars.addGrammar(htmlGrammar);
+        buffer.setText('foo();\nbar(1, 2);\nhtml `<b>x</b>`;');
+
+        const languageMode = new WASMTreeSitterLanguageMode({
+          grammar: jsGrammar, buffer, config: atom.config, grammars: atom.grammars
+        });
+        buffer.setLanguageMode(languageMode);
+        await languageMode.ready;
+
+        // Only the tagged template matched; `foo()` and `bar(1, 2)` never
+        // reached JS.
+        expect(language.calls.count()).toBe(1);
+      });
+
+      describe('in buffers tall enough to be processed in batches', () => {
+        // Mirrors `INJECTION_BATCH_CHARS` in the language mode.
+        const BATCH_CHARS = 128 * 1024;
+        // Every row is padded to this many characters, newline included, so
+        // that window boundaries fall at the start of known rows.
+        const ROW_CHARS = 64;
+        const ROWS_PER_WINDOW = BATCH_CHARS / ROW_CHARS; // 2048
+        const INJECTION = 'html `<b>x</b>`;';
+
+        // Long enough for three windows: rows 0–2048, 2048–4096, and
+        // 4096–4596.
+        const TOTAL_ROWS = 2 * ROWS_PER_WINDOW + 500;
+        const SINGLE_LINE_ROWS = [10, 3000, 4400];
+        // A multi-line injection that crosses the first window boundary, so
+        // both windows see its `call_expression`.
+        const BOUNDARY_ROW = ROWS_PER_WINDOW - 1;
+        const EXPECTED_ROWS = [10, BOUNDARY_ROW, 3000, 4400];
+
+        function row(text) {
+          return text.padEnd(ROW_CHARS - 1);
+        }
+
+        function buildTallText(totalRows = TOTAL_ROWS, singleLineRows = SINGLE_LINE_ROWS) {
+          let lines = new Array(totalRows).fill(row('a;'));
+          for (let r of singleLineRows) {
+            lines[r] = row(INJECTION);
+          }
+          if (totalRows > BOUNDARY_ROW + 2) {
+            lines[BOUNDARY_ROW] = row('html `<b>');
+            lines[BOUNDARY_ROW + 1] = row('x');
+            lines[BOUNDARY_ROW + 2] = row('</b>`;');
+          }
+          return lines.join('\n');
+        }
+
+        // `LanguageLayer` isn't exported, and a language mode creates its
+        // root layer and starts its first update in back-to-back promise
+        // callbacks — too late to spy on the instance. So we spy on the
+        // prototype, borrowed from a throwaway language mode.
+        async function getLanguageLayerPrototype() {
+          let scratchBuffer = new TextBuffer({ text: '' });
+          let scratchMode = new WASMTreeSitterLanguageMode({
+            grammar: jsGrammar,
+            buffer: scratchBuffer,
+            config: atom.config,
+            grammars: atom.grammars
+          });
+          await scratchMode.ready;
+          let proto = Object.getPrototypeOf(scratchMode.rootLanguageLayer);
+          scratchMode.destroy();
+          return proto;
+        }
+
+        function injectionRowsOf(languageMode) {
+          return Array.from(languageMode.rootLanguageLayer.childLayerMarkers)
+            .map(marker => marker.getRange().start.row)
+            .sort((a, b) => a - b);
+        }
+
+        async function loadTallBuffer(text = buildTallText(), { budgetMs } = {}) {
+          atom.grammars.addGrammar(jsGrammar);
+          atom.grammars.addGrammar(htmlGrammar);
+          let proto = await getLanguageLayerPrototype();
+          let batchSpy = spyOn(proto, '_populateInjectionsInBatches').and.callThrough();
+
+          buffer.setText(text);
+          const languageMode = new WASMTreeSitterLanguageMode({
+            grammar: jsGrammar, buffer, config: atom.config, grammars: atom.grammars
+          });
+          // The first update waits for promises, so this is set in time.
+          if (budgetMs !== undefined) { languageMode.injectionTaskBudgetMs = budgetMs; }
+          buffer.setLanguageMode(languageMode);
+          await languageMode.ready;
+          await languageMode.atTransactionEnd();
+          return { languageMode, batchSpy };
+        }
+
+        it('finds the same injections as an unbatched pass, without duplicates', async () => {
+          jasmine.useRealClock();
+          let { languageMode, batchSpy } = await loadTallBuffer();
+
+          expect(batchSpy.calls.all().some(call => call.object.depth === 0)).toBe(true);
+          expect(injectionRowsOf(languageMode)).toEqual(EXPECTED_ROWS);
+        });
+
+        it('finds the same injections when the injection point has a query', async () => {
+          jasmine.useRealClock();
+          jsGrammar.removeInjectionPoint(HTML_TEMPLATE_LITERAL_INJECTION_POINT);
+          jsGrammar.addInjectionPoint({
+            ...HTML_TEMPLATE_LITERAL_INJECTION_POINT,
+            query: `(call_expression arguments: (template_string)) @injection`
+          });
+          let { languageMode, batchSpy } = await loadTallBuffer();
+
+          expect(batchSpy.calls.all().some(call => call.object.depth === 0)).toBe(true);
+          expect(injectionRowsOf(languageMode)).toEqual(EXPECTED_ROWS);
+        });
+
+        it('batches a long buffer with no newlines', async () => {
+          jasmine.useRealClock();
+          // One row of `a;a;a;…`, with injections near the start, straddling
+          // the first window boundary, and in the third window.
+          let text = '';
+          let expectedColumns = [];
+          const fillTo = (index) => {
+            text += 'a;'.repeat(Math.floor((index - text.length) / 2));
+          };
+          for (let target of [20, BATCH_CHARS - 8, 2 * BATCH_CHARS + 1000]) {
+            fillTo(target);
+            expectedColumns.push(text.length);
+            text += INJECTION;
+          }
+          fillTo(2 * BATCH_CHARS + 50000);
+
+          let { languageMode, batchSpy } = await loadTallBuffer(text);
+
+          expect(buffer.getLineCount()).toBe(1);
+          expect(batchSpy.calls.all().some(call => call.object.depth === 0)).toBe(true);
+          let columns = Array.from(languageMode.rootLanguageLayer.childLayerMarkers)
+            .map(marker => marker.getRange().start.column)
+            .sort((a, b) => a - b);
+          expect(columns).toEqual(expectedColumns);
+        });
+
+        it('finds every injection when it yields at every opportunity', async () => {
+          jasmine.useRealClock();
+          let { languageMode, batchSpy } = await loadTallBuffer(buildTallText(), { budgetMs: 0 });
+
+          expect(batchSpy.calls.all().some(call => call.object.depth === 0)).toBe(true);
+          expect(injectionRowsOf(languageMode)).toEqual(EXPECTED_ROWS);
+        });
+
+        it('applies and parses injections before the pass reaches the next window', async () => {
+          jasmine.useRealClock();
+          atom.grammars.addGrammar(jsGrammar);
+          atom.grammars.addGrammar(htmlGrammar);
+          let proto = await getLanguageLayerPrototype();
+
+          // When the root layer queries its second window, look at what the
+          // first window produced.
+          const originalCandidates = proto._injectionCandidatesForRange;
+          let rootWindowCalls = 0;
+          let seenAtSecondWindow = null;
+          spyOn(proto, '_injectionCandidatesForRange').and.callFake(function (...args) {
+            if (this.depth === 0 && ++rootWindowCalls === 2) {
+              seenAtSecondWindow = Array.from(this.childLayerMarkers).map(marker => ({
+                row: marker.getRange().start.row,
+                parsed: !!marker.languageLayer.tree
+              }));
+            }
+            return originalCandidates.apply(this, args);
+          });
+
+          buffer.setText(buildTallText());
+          const languageMode = new WASMTreeSitterLanguageMode({
+            grammar: jsGrammar, buffer, config: atom.config, grammars: atom.grammars
+          });
+          buffer.setLanguageMode(languageMode);
+          await languageMode.ready;
+          await languageMode.atTransactionEnd();
+
+          // The injection that crosses into the second window starts in the
+          // first, so the first window found it too.
+          expect(seenAtSecondWindow).toEqual([
+            { row: 10, parsed: true },
+            { row: BOUNDARY_ROW, parsed: true }
+          ]);
+          expect(injectionRowsOf(languageMode)).toEqual(EXPECTED_ROWS);
+        });
+
+        it('reuses existing injection layers when a batched pass revisits them', async () => {
+          jasmine.useRealClock();
+          let { languageMode } = await loadTallBuffer(buildTallText(), { budgetMs: 0 });
+          let layer = languageMode.rootLanguageLayer;
+          let markersBefore = Array.from(layer.childLayerMarkers);
+          let batchSpy = layer._populateInjectionsInBatches;
+          batchSpy.calls.reset();
+
+          // Revisit the whole buffer, as adding an injection point does.
+          await layer._populateInjections(
+            new Range(Point.ZERO, Point.INFINITY),
+            null
+          );
+
+          expect(batchSpy).toHaveBeenCalled();
+          expect(Array.from(layer.childLayerMarkers)).toEqual(markersBefore);
+          for (let marker of markersBefore) {
+            expect(marker.languageLayer.destroyed).toBeFalsy();
+          }
+          expect(injectionRowsOf(languageMode)).toEqual(EXPECTED_ROWS);
+        });
+
+        it('finishes the job on the next update if the buffer changes mid-batch', async () => {
+          jasmine.useRealClock();
+          atom.grammars.addGrammar(jsGrammar);
+          atom.grammars.addGrammar(htmlGrammar);
+          let proto = await getLanguageLayerPrototype();
+
+          // After the root layer's first window, schedule an edit. It's queued
+          // before the pass's next `setImmediate`, so it lands at that yield
+          // and the pass must abandon its work.
+          const originalCandidates = proto._injectionCandidatesForRange;
+          let rootWindowCalls = 0;
+          spyOn(proto, '_injectionCandidatesForRange').and.callFake(function (...args) {
+            if (this.depth === 0) {
+              rootWindowCalls++;
+              if (rootWindowCalls === 1) {
+                setImmediate(() => buffer.insert([0, 0], 'b;\n'));
+              }
+            }
+            return originalCandidates.apply(this, args);
+          });
+
+          buffer.setText(buildTallText());
+          const languageMode = new WASMTreeSitterLanguageMode({
+            grammar: jsGrammar, buffer, config: atom.config, grammars: atom.grammars
+          });
+          // Yield at every opportunity, so that the pass can't finish before
+          // the edit lands.
+          languageMode.injectionTaskBudgetMs = 0;
+          buffer.setLanguageMode(languageMode);
+          await languageMode.ready;
+          // The edit's transaction was adopted by the initial update; it must
+          // still settle, without waiting for another edit.
+          await languageMode.atTransactionEnd();
+
+          // One full pass is three windows; the abandoned pass adds at least
+          // one more.
+          expect(rootWindowCalls).toBeGreaterThan(3);
+          expect(languageMode.rootLanguageLayer.pendingInjectionMarker).toBeFalsy();
+          // Every injection is present, shifted down by the inserted line.
+          expect(injectionRowsOf(languageMode)).toEqual(EXPECTED_ROWS.map(row => row + 1));
+        });
+
+        it('tracks an abandoned range through the edit that interrupted it', async () => {
+          jasmine.useRealClock();
+          atom.grammars.addGrammar(jsGrammar);
+          atom.grammars.addGrammar(htmlGrammar);
+
+          buffer.setText(new Array(1000).fill('a;').join('\n'));
+          const languageMode = new WASMTreeSitterLanguageMode({
+            grammar: jsGrammar, buffer, config: atom.config, grammars: atom.grammars
+          });
+          // Yield at every opportunity, so that the pass can't finish before
+          // the edit lands.
+          languageMode.injectionTaskBudgetMs = 0;
+          buffer.setLanguageMode(languageMode);
+          await languageMode.ready;
+
+          // Paste a block tall enough to be gathered in batches into the
+          // middle of the buffer, so the batched range doesn't reach the end
+          // of the buffer. One injection sits near the block's end.
+          const PASTE_ROW = 500;
+          const BLOCK_ROWS = ROWS_PER_WINDOW + 1000;
+          const BLOCK_INJECTION_ROWS = [10, BLOCK_ROWS - 5];
+
+          // After the paste's first window, insert lines above the batched
+          // range. The abandoned range must move down with the text, or the
+          // injection near the block's end falls outside it.
+          const INSERTED_ROWS = 100;
+          let layer = languageMode.rootLanguageLayer;
+          const originalCandidates = layer._injectionCandidatesForRange;
+          let windowCalls = 0;
+          spyOn(layer, '_injectionCandidatesForRange').and.callFake(function (...args) {
+            windowCalls++;
+            if (windowCalls === 1) {
+              setImmediate(() => {
+                buffer.insert([0, 0], 'b;\n'.repeat(INSERTED_ROWS));
+              });
+            }
+            return originalCandidates.apply(this, args);
+          });
+
+          buffer.insert([PASTE_ROW, 0], buildTallText(BLOCK_ROWS, BLOCK_INJECTION_ROWS) + '\n');
+          await languageMode.atTransactionEnd();
+          await languageMode.atTransactionEnd();
+
+          expect(windowCalls).toBeGreaterThan(2);
+          expect(layer.pendingInjectionMarker).toBeFalsy();
+          // `buildTallText` also adds the injection at `BOUNDARY_ROW`.
+          expect(injectionRowsOf(languageMode)).toEqual(
+            [10, BOUNDARY_ROW, BLOCK_ROWS - 5].map(row => row + PASTE_ROW + INSERTED_ROWS)
+          );
+        });
+      });
     });
   });
 
@@ -1664,7 +1973,7 @@ describe('WASMTreeSitterLanguageMode', () => {
       const initialSeed = Date.now();
       for (let i = 0, trialCount = 10; i < trialCount; i++) {
         let seed = initialSeed + i;
-        // seed = 1541201470759
+        // seed = 1796494813307
         const random = Random(seed);
 
         // Parse the initial content and render all of the screen lines.
@@ -2778,6 +3087,347 @@ describe('WASMTreeSitterLanguageMode', () => {
         `
       );
     });
+
+    it('invalidates the fold cache for every row a range touches', async () => {
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      buffer.setText('a\nb\nc\nd\ne\nf\n');
+
+      const languageMode = new WASMTreeSitterLanguageMode({ grammar, buffer });
+      buffer.setLanguageMode(languageMode);
+      await languageMode.ready;
+
+      function invalidatedRowsFor(range) {
+        languageMode.isFoldableCache = [false, false, false, false, false, false];
+        languageMode.emitFoldUpdate(range);
+        let rows = [];
+        languageMode.isFoldableCache.forEach((value, row) => {
+          if (value === undefined) { rows.push(row); }
+        });
+        return rows;
+      }
+
+      // Ends partway through a row.
+      expect(invalidatedRowsFor(new TextBuffer.Range([1, 0], [3, 1]))).toEqual([1, 2, 3]);
+      // Starts and ends on the same row.
+      expect(invalidatedRowsFor(new TextBuffer.Range([2, 0], [2, 1]))).toEqual([2]);
+      // Ends at the very start of a row, so it doesn't touch that row.
+      expect(invalidatedRowsFor(new TextBuffer.Range([1, 0], [3, 0]))).toEqual([1, 2]);
+    });
+
+    // `isFoldableAtRow` fills its cache in chunks of 256 buffer rows, and
+    // divided folds look for their `@fold.end` in windows of 256 rows.
+    describe('when the buffer spans more than one fold cache chunk', () => {
+      function lines(count, makeLine) {
+        return Array.from({ length: count }, (_, i) => makeLine(i));
+      }
+
+      function foldableRowsBetween(languageMode, startRow, endRow) {
+        let rows = [];
+        for (let row = startRow; row < endRow; row++) {
+          if (languageMode.isFoldableAtRow(row)) { rows.push(row); }
+        }
+        return rows;
+      }
+
+      it('finds the fold containing a point by looking up a chunk at a time', async () => {
+        const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+
+        await grammar.setQueryForTest('foldsQuery', `
+          (statement_block) @fold
+        `);
+
+        // An outer fold from row 10 to row 600, in the first and third chunks,
+        // with an inner fold on rows 300–302 in the second chunk.
+        buffer.setText([
+          ...lines(10, i => `// ${i}`),
+          'function a () {',
+          ...lines(289, () => '  b();'),
+          '  if (c) {',
+          '    d();',
+          '  }',
+          ...lines(297, () => '  b();'),
+          '}',
+          ''
+        ].join('\n'));
+
+        const languageMode = new WASMTreeSitterLanguageMode({ grammar, buffer });
+        buffer.setLanguageMode(languageMode);
+        await languageMode.ready;
+        expect(buffer.lineForRow(300)).toBe('  if (c) {');
+        expect(buffer.lineForRow(600)).toBe('}');
+
+        // Walking back from row 500 to row 10 takes one query for each of the
+        // two chunks involved.
+        const resolver = languageMode.rootLanguageLayer.foldResolver;
+        resolver.reset();
+        languageMode.isFoldableCache = [];
+        spyOn(resolver, 'buildBoundaries').and.callThrough();
+        const outerFold = languageMode.getFoldableRangeContainingPoint([500, 2]);
+        expect(resolver.buildBoundaries.calls.count()).toBe(2);
+
+        expect(outerFold).toEqual(languageMode.getFoldRangeForRow(10));
+        const innerFold = languageMode.getFoldRangeForRow(300);
+        expect(languageMode.getFoldableRangeContainingPoint([301, 4])).toEqual(innerFold);
+
+        // The fold on a point's own row contains the point only when the point
+        // is at the end of that row.
+        expect(languageMode.getFoldableRangeContainingPoint([300, 10])).toEqual(innerFold);
+        expect(languageMode.getFoldableRangeContainingPoint([300, 2])).toEqual(outerFold);
+
+        expect(languageMode.getFoldableRangeContainingPoint([5, 0])).toBe(null);
+      });
+
+      it('reports foldability on both sides of a chunk boundary', async () => {
+        const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+
+        await grammar.setQueryForTest('foldsQuery', `
+          (statement_block) @fold
+        `);
+
+        // The outer fold starts on row 255 (the last row of the first chunk)
+        // and the inner fold starts on row 256 (the first row of the second).
+        buffer.setText([
+          ...lines(255, i => `// ${i}`),
+          'function a () {',
+          '  if (b) {',
+          '    c();',
+          '  }',
+          '}',
+          ''
+        ].join('\n'));
+
+        const languageMode = new WASMTreeSitterLanguageMode({ grammar, buffer });
+        buffer.setLanguageMode(languageMode);
+        await languageMode.ready;
+        languageMode.isFoldableCache = [];
+
+        expect(foldableRowsBetween(languageMode, 0, 262)).toEqual([255, 256]);
+
+        // Push both folds into the second chunk.
+        buffer.insert([0, 0], '// new\n');
+        await languageMode.atTransactionEnd();
+
+        expect(foldableRowsBetween(languageMode, 0, 262)).toEqual([256, 257]);
+
+        languageMode.isFoldableCache = [];
+        expect(foldableRowsBetween(languageMode, 0, 262)).toEqual([256, 257]);
+      });
+
+      it('finds a @fold.end several windows away, even when nested folds straddle a window boundary', async () => {
+        const grammar = new WASMTreeSitterGrammar(atom.grammars, cGrammarPath, cConfig);
+
+        await grammar.setQueryForTest('foldsQuery', `
+          "#ifdef" @fold.start
+          "#endif" @fold.end
+        `);
+
+        // The outer `#ifdef` on row 0 matches the `#endif` on row 600, three
+        // windows away. The inner pair starts in the first window and ends on
+        // row 256 — the first row of the second window and of the second
+        // chunk.
+        buffer.setText([
+          '#ifdef A',
+          ...lines(249, i => `int a${i};`),
+          '#ifdef B',
+          ...lines(5, i => `int b${i};`),
+          '#endif',
+          ...lines(343, i => `int c${i};`),
+          '#endif',
+          ''
+        ].join('\n'));
+
+        const languageMode = new WASMTreeSitterLanguageMode({ grammar, buffer });
+        buffer.setLanguageMode(languageMode);
+        await languageMode.ready;
+        expect(buffer.lineForRow(250)).toBe('#ifdef B');
+        expect(buffer.lineForRow(256)).toBe('#endif');
+        expect(buffer.lineForRow(600)).toBe('#endif');
+
+        languageMode.isFoldableCache = [];
+        expect(foldableRowsBetween(languageMode, 0, 601)).toEqual([0, 250]);
+
+        // A `@fold.end` at the start of a line ends the fold at the end of the
+        // previous line.
+        expect(languageMode.getFoldRangeForRow(0).end.row).toBe(599);
+        expect(languageMode.getFoldRangeForRow(250).end.row).toBe(255);
+      });
+
+      it('reports foldability from injection layers outside of the first chunk', async () => {
+        jasmine.useRealClock();
+        const htmlGrammar = new WASMTreeSitterGrammar(
+          atom.grammars,
+          htmlGrammarPath,
+          htmlConfig
+        );
+
+        await htmlGrammar.setQueryForTest('foldsQuery', `
+          (element) @fold
+        `);
+
+        const jsGrammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+
+        await jsGrammar.setQueryForTest('foldsQuery', `
+          (statement_block) @fold
+        `);
+
+        jsGrammar.addInjectionPoint(HTML_TEMPLATE_LITERAL_INJECTION_POINT);
+
+        atom.grammars.addGrammar(htmlGrammar);
+
+        // Only the HTML layer has a fold on row 301; only the JS layer has a
+        // fold on row 304.
+        buffer.setText([
+          ...lines(300, i => `// ${i}`),
+          'a = html`',
+          '  <div>',
+          '  </div>',
+          '`;',
+          'function b () {',
+          '}',
+          ''
+        ].join('\n'));
+
+        const languageMode = new WASMTreeSitterLanguageMode({
+          grammar: jsGrammar,
+          buffer,
+          config: atom.config,
+          grammars: atom.grammars
+        });
+
+        buffer.setLanguageMode(languageMode);
+        await languageMode.ready;
+        languageMode.isFoldableCache = [];
+
+        expect(foldableRowsBetween(languageMode, 256, 307)).toEqual([301, 304]);
+      });
+    });
+  });
+
+  describe('HighlightIterator::seek(start, end)', () => {
+    // `end` was historically a buffer row; as of `text-buffer` 16 it's a
+    // buffer position. We support both.
+    const JS_QUERY = scm`
+      ["let"] @keyword
+      (identifier) @variable
+      (string) @string
+    `;
+
+    let languageMode;
+    beforeEach(async () => {
+      buffer.setText(dedent`
+        let a = 'x';
+        let b = 'y';
+        let c = 'z';
+      `);
+      languageMode = await prepareTSLanguageMode(buffer, { jsQuery: JS_QUERY });
+    });
+
+    describe('when `end` is a row number', () => {
+      it('reports boundaries through the end of that row and no further', () => {
+        let { boundaries } = collectBoundaries(languageMode, new Point(0, 0), 1);
+        expect(boundaries.some(b => b.position.row === 1)).toBe(true);
+        expect(boundaries.some(b => b.position.isEqual([1, 11]))).toBe(true);
+        expect(boundaries.every(b => b.position.row <= 1)).toBe(true);
+      });
+
+      it('treats row 0 as a row, not as an omitted argument', () => {
+        let { boundaries } = collectBoundaries(languageMode, new Point(0, 0), 0);
+        expect(boundaries.length).toBeGreaterThan(0);
+        expect(boundaries.every(b => b.position.row === 0)).toBe(true);
+      });
+    });
+
+    describe('when `end` is omitted', () => {
+      it('reports boundaries through the end of the buffer', () => {
+        let throughLastRow = collectBoundaries(languageMode, new Point(0, 0), 2);
+        expect(throughLastRow.boundaries.some(b => b.position.row === 2)).toBe(true);
+        expect(collectBoundaries(languageMode, new Point(0, 0))).toEqual(throughLastRow);
+        expect(collectBoundaries(languageMode, new Point(0, 0), null)).toEqual(throughLastRow);
+      });
+    });
+
+    describe('when `end` is a point', () => {
+      it('behaves identically to a row number when the point is at the end of that row', () => {
+        for (let start of [new Point(0, 0), new Point(1, 4)]) {
+          for (let row = start.row; row <= 2; row++) {
+            let end = new Point(row, buffer.lineLengthForRow(row));
+            expect(collectBoundaries(languageMode, start, end))
+              .toEqual(collectBoundaries(languageMode, start, row));
+          }
+        }
+      });
+
+      it('reports boundaries up to and including the point, and none after', () => {
+        let start = new Point(0, 0);
+        // The end of the `a` identifier.
+        let end = new Point(0, 5);
+        let result = collectBoundaries(languageMode, start, end);
+
+        expect(result.boundaries.every(b => b.position.isLessThanOrEqual(end))).toBe(true);
+        expect(
+          result.boundaries.some(b => b.position.isEqual(end) && b.close.includes('variable'))
+        ).toBe(true);
+        expect(result).toEqual(
+          boundariesThrough(collectBoundaries(languageMode, start, 0), end)
+        );
+      });
+
+      it('accepts a point-like object', () => {
+        expect(collectBoundaries(languageMode, new Point(0, 0), { row: 0, column: 5 }))
+          .toEqual(collectBoundaries(languageMode, new Point(0, 0), new Point(0, 5)));
+      });
+
+      it('respects the point when deciding which injections contribute boundaries', async () => {
+        buffer.setText('let r = /ab+c/;');
+        languageMode = await prepareTSLanguageMode(buffer, {
+          jsQuery: scm` (regex) @regex-outer `,
+          regexQuery: scm` (pattern) @string.regexp `
+        });
+        // Wait for injections.
+        await wait(100);
+        expect(languageMode.getAllInjectionLayers().length).toBe(1);
+
+        let start = new Point(0, 0);
+        let full = collectBoundaries(languageMode, start, 0);
+        let regexOpen = full.boundaries.find(b => b.open.includes('string.regexp'));
+        // The pattern `ab+c` starts after `let r = /`.
+        expect(regexOpen.position).toEqual(new Point(0, 9));
+
+        // A point before the injection begins: nothing from the injection.
+        let before = collectBoundaries(languageMode, start, new Point(0, 5));
+        expect(
+          before.boundaries.some(b => [...b.open, ...b.close].includes('string.regexp'))
+        ).toBe(false);
+        expect(before).toEqual(boundariesThrough(full, new Point(0, 5)));
+
+        // A point inside the injection: it opens its scope, but doesn't close
+        // it, and reports nothing past the point.
+        let inside = collectBoundaries(languageMode, start, new Point(0, 11));
+        expect(inside.boundaries.some(b => b.open.includes('string.regexp'))).toBe(true);
+        expect(inside.boundaries.some(b => b.close.includes('string.regexp'))).toBe(false);
+        expect(inside).toEqual(boundariesThrough(full, new Point(0, 11)));
+      });
+    });
+
+    it('highlights lines of any length', async () => {
+      // There used to be a 10,000-character limit beyond which no
+      // highlighting would be applied to a line.
+      let prefix = `let a = '${'x'.repeat(20000)}'; let `;
+      buffer.setText(`${prefix}b = 1;`);
+      await languageMode.atTransactionEnd();
+
+      let column = prefix.length;
+      expect(
+        editor.scopeDescriptorForBufferPosition([0, column]).getScopesArray()
+      ).toContain('variable');
+
+      let { boundaries } = collectBoundaries(
+        languageMode,
+        new Point(0, column),
+        new Point(0, column + 1)
+      );
+      expect(boundaries.some(b => b.open.includes('variable'))).toBe(true);
+    });
   });
 
   describe('.scopeDescriptorForPosition', () => {
@@ -3040,7 +3690,10 @@ describe('WASMTreeSitterLanguageMode', () => {
 
       try {
         const rootIterator = rootLayer.buildHighlightIterator();
-        const [hasBoundaries, openScopes] = rootIterator.seek(new Point(0, 15), 0);
+        const [hasBoundaries, openScopes] = rootIterator.seek(
+          new Point(0, 15),
+          buffer.clipPosition(new Point(0, Infinity))
+        );
         expect(hasBoundaries).toBe(false);
         expect(openScopes.size).toBe(0);
 
@@ -4017,7 +4670,6 @@ describe('WASMTreeSitterLanguageMode', () => {
 
       editor.undo();
       editor.undo();
-      editor.undo();
 
       expect(buffer.getText()).toEqual(originalText);
     });
@@ -4569,6 +5221,115 @@ describe('WASMTreeSitterLanguageMode', () => {
       expect(editor.lineTextForBufferRow(2)).toEqual(`    } `);
     });
 
+    it('does not parse synchronously to hint a dedent while the initial parse is in progress', async () => {
+      jasmine.useRealClock();
+      editor.updateAutoIndent(true);
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      await grammar.setQueryForTest('indentsQuery', scm`
+        ["{"] @indent
+        ["}"] @dedent
+      `);
+
+      // Long enough that the initial parse can't finish within
+      // `syncTimeoutMicros` and has to go async. (Built from strings so that
+      // the whitespace-only row survives.)
+      buffer.setText([
+        'class Example {',
+        '  if (foo) {',
+        '    ',
+        '}',
+        'let x = 1;\n'.repeat(20000)
+      ].join('\n'));
+
+      const languageMode = new WASMTreeSitterLanguageMode({
+        grammar, buffer, syncTimeoutMicros: 10
+      });
+      let startedParsing;
+      let parseStarted = new Promise(resolve => startedParsing = resolve);
+      let originalParseAsync = languageMode.parseAsync;
+      spyOn(languageMode, 'parseAsync').and.callFake(function (...args) {
+        let result = originalParseAsync.apply(this, args);
+        startedParsing();
+        return result;
+      });
+      buffer.setLanguageMode(languageMode);
+      await parseStarted;
+
+      // If the initial parse were already done, this spec would prove nothing.
+      expect(languageMode.rootLanguageLayer.tree).toBeNull();
+
+      let parseSpy = spyOn(languageMode, 'parse').and.callThrough();
+      editor.setCursorBufferPosition([2, 4]);
+      editor.insertText('}', { autoIndent: true });
+
+      expect(parseSpy).not.toHaveBeenCalled();
+      // No tree, so no dedent: the row keeps the indentation that was typed.
+      expect(editor.lineTextForBufferRow(2)).toEqual(`    }`);
+
+      await languageMode.ready;
+      await languageMode.atTransactionEnd();
+    });
+
+    describe('when several cursors each ask for a dedent in one transaction', () => {
+      // Built from strings so that the whitespace-only rows survive.
+      const text = [
+        'function a() {',
+        '  if (foo) {',
+        '    ',
+        '}',
+        'function b() {',
+        '  if (bar) {',
+        '    ',
+        '}'
+      ].join('\n');
+
+      async function setUp() {
+        jasmine.useRealClock();
+        editor.updateAutoIndent(true);
+        const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+        await grammar.setQueryForTest('indentsQuery', scm`
+          ["{"] @indent
+          ["}"] @dedent
+        `);
+        buffer.setText(text);
+        const languageMode = new WASMTreeSitterLanguageMode({ grammar, buffer });
+        buffer.setLanguageMode(languageMode);
+        await languageMode.ready;
+        await wait(0);
+        editor.setCursorBufferPosition([2, 4]);
+        editor.addCursorAtBufferPosition([6, 4]);
+        return languageMode;
+      }
+
+      it('re-parses synchronously while within the re-parse budget', async () => {
+        let languageMode = await setUp();
+        let parseSpy = spyOn(languageMode, 'parse').and.callThrough();
+
+        editor.insertText('}', { autoIndent: true });
+
+        expect(parseSpy).toHaveBeenCalled();
+        expect(editor.lineTextForBufferRow(2)).toEqual(`  }`);
+        expect(editor.lineTextForBufferRow(6)).toEqual(`  }`);
+      });
+
+      it('stops re-parsing synchronously once the budget is used up', async () => {
+        let languageMode = await setUp();
+        languageMode.transactionReparseBudgetMs = 0;
+        languageMode.currentTransactionReparseBudgetMs = 0;
+        let parseSpy = spyOn(languageMode, 'parse').and.callThrough();
+
+        editor.insertText('}', { autoIndent: true });
+        expect(parseSpy).not.toHaveBeenCalled();
+
+        await languageMode.atTransactionEnd();
+        await wait(0);
+        // The transaction made more than one change, so by the time the tree
+        // is fresh it's too late to dedent safely; the rows are left alone.
+        expect(editor.lineTextForBufferRow(2)).toEqual(`    }`);
+        expect(editor.lineTextForBufferRow(6)).toEqual(`    }`);
+      });
+    });
+
     it('maintains indent level through multiple newlines (removeTrailingWhitespace: true)', async () => {
       jasmine.useRealClock();
       editor.updateAutoIndent(true);
@@ -4765,6 +5526,278 @@ describe('WASMTreeSitterLanguageMode', () => {
     })
 
   });
+
+  describe('reading buffer text for parsing', () => {
+    beforeEach(() => {
+      jasmine.useRealClock();
+    });
+
+    async function loadLanguageMode(text, options = {}) {
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      buffer.setText(text);
+      const languageMode = new WASMTreeSitterLanguageMode({ buffer, grammar, ...options });
+      buffer.setLanguageMode(languageMode);
+      await languageMode.ready;
+      return languageMode;
+    }
+
+    it('gives each job of an async parse its own time budget', async () => {
+      const SYNC_TIMEOUT_MICROS = 1000;
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      // Long enough that the initial parse takes many jobs.
+      buffer.setText('let x = 1;\n'.repeat(50000));
+      const languageMode = new WASMTreeSitterLanguageMode({
+        buffer, grammar, syncTimeoutMicros: SYNC_TIMEOUT_MICROS
+      });
+
+      // Time every `Parser#parse` call on the parsers this language mode uses.
+      // Each call is one job of an async parse (or the first, synchronous
+      // attempt).
+      let jobTimes = [];
+      let originalGetParser = languageMode.getOrCreateParserForLanguage;
+      spyOn(languageMode, 'getOrCreateParserForLanguage').and.callFake(function (...args) {
+        let parser = originalGetParser.apply(this, args);
+        if (!jobTimes.parsers?.has(parser)) {
+          (jobTimes.parsers ??= new Set()).add(parser);
+          let originalParse = parser.parse;
+          parser.parse = function (...parseArgs) {
+            let start = performance.now();
+            try {
+              return originalParse.apply(this, parseArgs);
+            } finally {
+              jobTimes.push(performance.now() - start);
+            }
+          };
+        }
+        return parser;
+      });
+
+      buffer.setLanguageMode(languageMode);
+      await languageMode.ready;
+
+      // If the parse finished in a few jobs, this spec proves nothing.
+      expect(jobTimes.length).toBeGreaterThan(10);
+
+      // Every job but the last should run until its budget is spent. If one
+      // budget were shared by all the jobs, every job after the first would
+      // stop almost immediately, and the average would be a few microseconds.
+      let fullJobs = jobTimes.slice(0, -1);
+      let averageMs = fullJobs.reduce((a, b) => a + b, 0) / fullJobs.length;
+      expect(averageMs).toBeGreaterThan((SYNC_TIMEOUT_MICROS / 1000) / 2);
+    });
+
+    it("doesn't copy the whole buffer when the buffer changes", async () => {
+      const languageMode = await loadLanguageMode('let x = 1;\n'.repeat(100));
+      spyOn(buffer, 'getText').and.callThrough();
+
+      buffer.insert([0, 0], 'let y = 2;\n');
+      await languageMode.atTransactionEnd();
+      buffer.setTextInRange([[5, 4], [5, 5]], 'z');
+      await languageMode.atTransactionEnd();
+
+      expect(buffer.getText).not.toHaveBeenCalled();
+    });
+
+    it('reads correctly when a chunk boundary falls between a CR and LF', async () => {
+      // The parse callback returns 1,024 characters at a time. Put the `\r`
+      // of a line ending at index 1023, so that the next read starts on the
+      // `\n` — an index that no `Point` can represent.
+      let firstLine = 'let a = "' + 'x'.repeat(1012) + '";';
+      expect(firstLine.length).toBe(1023);
+      let text = `${firstLine}\r\nlet b = 1;\r\n`;
+      const languageMode = await loadLanguageMode(text);
+
+      let { rootNode } = languageMode.rootLanguageLayer.tree;
+      expect(rootNode.hasError).toBe(false);
+      expect(rootNode.namedChildren.map(n => n.startIndex)).toEqual([0, 1025]);
+      // Reads after the parse go to the live buffer by index, too.
+      expect(rootNode.text).toBe(buffer.getText());
+    });
+
+    it('reads current text from a cached window, discarding it on every change', async () => {
+      // Longer than one 64K window, so reads past it need a second fetch.
+      let lines = [];
+      for (let i = 0; i < 10000; i++) { lines.push(`let v${i} = ${i};`); }
+      let text = lines.join('\n');
+      expect(text.length).toBeGreaterThan(2 * 64 * 1024);
+      const languageMode = await loadLanguageMode(text);
+
+      // Reads anywhere match the buffer, including past the first window.
+      for (let index of [0, 5000, 64 * 1024 - 10, 64 * 1024 + 7, text.length - 5]) {
+        let chunk = languageMode.readCurrentText(index);
+        expect(chunk.length).toBeGreaterThan(0);
+        expect(chunk).toBe(text.slice(index, index + chunk.length));
+      }
+      expect(languageMode.readCurrentText(text.length)).toBe('');
+
+      // Fill the window, then edit inside it; the next read must see the edit.
+      languageMode.readCurrentText(0);
+      buffer.setTextInRange([[0, 0], [0, 3]], 'const');
+      expect(languageMode.readCurrentText(0).startsWith('const v0 = 0;')).toBe(true);
+
+      // And so must `node.text`, which reads through the same path.
+      await languageMode.atTransactionEnd();
+      let { rootNode } = languageMode.rootLanguageLayer.tree;
+      expect(rootNode.firstChild.text).toBe('const v0 = 0;');
+      expect(rootNode.text).toBe(buffer.getText());
+    });
+
+    it("doesn't start a parse once the language mode is destroyed", async () => {
+      // A layer's first update waits for its language to load, so its parse
+      // can begin after the language mode and buffer are gone.
+      const languageMode = await loadLanguageMode('let x = 1;');
+      let language = languageMode.rootLanguageLayer.grammar.getLanguageSync();
+      buffer.destroy();
+
+      let result;
+      expect(() => {
+        result = languageMode.parseAsync(language, null, undefined);
+      }).not.toThrow();
+      expect(await result).toBeNull();
+    });
+
+    it('parses the text as it was when an async parse began', async () => {
+      const languageMode = await loadLanguageMode('let x = 1;\n'.repeat(20000), {
+        syncTimeoutMicros: 10
+      });
+      let parseSpy = spyOn(languageMode, 'parseAsync').and.callThrough();
+
+      buffer.setTextInRange([[0, 0], [0, 0]], 'const y = 2;\n');
+      // If the reparse finished synchronously, this spec proves nothing.
+      expect(parseSpy.calls.mostRecent().returnValue.then).toBeDefined();
+      expect(buffer.getTextSnapshotCount()).toBe(1);
+
+      // Edit again while that parse is still running.
+      buffer.setTextInRange([[1, 0], [1, 0]], 'const z = 3;\n');
+      await languageMode.atTransactionEnd();
+      await languageMode.atTransactionEnd();
+
+      // Every snapshot was released when its parse finished.
+      expect(buffer.getTextSnapshotCount()).toBe(0);
+
+      // The incrementally updated tree matches a fresh parse of the final text.
+      let freshBuffer = new TextBuffer({ text: buffer.getText() });
+      let freshMode = await (async () => {
+        const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+        const mode = new WASMTreeSitterLanguageMode({ buffer: freshBuffer, grammar });
+        freshBuffer.setLanguageMode(mode);
+        await mode.ready;
+        return mode;
+      })();
+      let tree = languageMode.rootLanguageLayer.tree;
+      expect(tree.rootNode.hasError).toBe(false);
+      expect(tree.rootNode.toString()).toBe(freshMode.rootLanguageLayer.tree.rootNode.toString());
+      freshMode.destroy();
+      freshBuffer.destroy();
+    });
+  });
+
+  describe('.destroy', () => {
+    beforeEach(() => {
+      jasmine.useRealClock();
+    });
+
+    it('releases the emitter, layers, and parsers', async () => {
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      buffer.setText('let x = 1;');
+      const languageMode = new WASMTreeSitterLanguageMode({ buffer, grammar });
+      buffer.setLanguageMode(languageMode);
+      await languageMode.ready;
+
+      let layer = languageMode.rootLanguageLayer;
+
+      buffer.setLanguageMode(null);
+
+      expect(languageMode.emitter.disposed).toBe(true);
+      expect(languageMode.parsersByLanguage.size).toBe(0);
+      expect(layer.destroyed).toBe(true);
+      expect(layer.tree).toBeNull();
+    });
+
+    it('settles a pending transaction when destroyed mid-update', async () => {
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      buffer.setText('let x = 1;');
+      const languageMode = new WASMTreeSitterLanguageMode({ buffer, grammar });
+      buffer.setLanguageMode(languageMode);
+      await languageMode.ready;
+
+      // The edit starts a transaction whose update finishes asynchronously;
+      // replace the language mode before it does.
+      buffer.setText('');
+      buffer.setLanguageMode(null);
+
+      // Callers holding on to the old language mode must not wait forever.
+      let outcome = await Promise.race([
+        languageMode.atTransactionEnd().then(() => 'settled'),
+        new Promise(resolve => setTimeout(() => resolve('pending'), 1000))
+      ]);
+      expect(outcome).toBe('settled');
+    });
+
+    it('cancels an in-progress async parse when the language mode is destroyed', async () => {
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      buffer.setText('let x = 1;\n'.repeat(20000));
+      const languageMode = new WASMTreeSitterLanguageMode({
+        buffer,
+        grammar,
+        syncTimeoutMicros: 10
+      });
+      buffer.setLanguageMode(languageMode);
+      await languageMode.ready;
+
+      let layer = languageMode.rootLanguageLayer;
+      let parseSpy = spyOn(languageMode, 'parseAsync').and.callThrough();
+      buffer.setTextInRange([[0, 0], [0, 0]], 'const y = 2;\n');
+
+      // If the reparse finished synchronously, this spec proves nothing.
+      expect(parseSpy.calls.mostRecent().returnValue.then).toBeDefined();
+      let parsePromise = layer.currentParsePromise;
+
+      buffer.setLanguageMode(null);
+
+      // The next batch must not run against the deleted `Parser`.
+      await parsePromise;
+      expect(layer.tree).toBeNull();
+    });
+
+    it('cancels an in-progress async parse when only the layer is destroyed', async () => {
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      buffer.setText('let x = 1;\n'.repeat(20000));
+      const languageMode = new WASMTreeSitterLanguageMode({
+        buffer,
+        grammar,
+        syncTimeoutMicros: 10
+      });
+      buffer.setLanguageMode(languageMode);
+      await languageMode.ready;
+
+      let layer = languageMode.rootLanguageLayer;
+      let parseSpy = spyOn(languageMode, 'parseAsync').and.callThrough();
+      buffer.setTextInRange([[0, 0], [0, 0]], 'const y = 2;\n');
+      expect(parseSpy.calls.mostRecent().returnValue.then).toBeDefined();
+      let parsePromise = layer.currentParsePromise;
+
+      layer.destroy();
+
+      // The finished parse must not assign a new (and never-deleted) tree to
+      // the destroyed layer.
+      await parsePromise;
+      expect(layer.tree).toBeNull();
+    });
+
+    it('creates no layers or parsers if destroyed before it is ready', async () => {
+      const grammar = new WASMTreeSitterGrammar(atom.grammars, jsGrammarPath, jsConfig);
+      buffer.setText('let x = 1;');
+      const languageMode = new WASMTreeSitterLanguageMode({ buffer, grammar });
+      buffer.setLanguageMode(languageMode);
+      let ready = languageMode.ready;
+      buffer.setLanguageMode(null);
+
+      await ready;
+      expect(languageMode.rootLanguageLayer).toBeNull();
+      expect(languageMode.parsersByLanguage.size).toBe(0);
+    });
+  });
 });
 
 async function nextHighlightingUpdate(languageMode) {
@@ -4779,6 +5812,39 @@ async function nextHighlightingUpdate(languageMode) {
 //     });
 //   });
 // }
+
+// Seeks a fresh highlight iterator from `start` to `end`, then walks it to
+// exhaustion. Returns the already-open scopes and every boundary reported,
+// with scope IDs translated to scope names.
+function collectBoundaries(languageMode, start, end) {
+  const iterator = languageMode.buildHighlightIterator();
+  const names = (ids) => ids.map(id => languageMode.scopeNameForScopeId(id));
+  const openScopes = names(iterator.seek(start, end) || []);
+  const boundaries = [];
+
+  for (let i = 0; i < 10000; i++) {
+    let position = Point.fromObject(iterator.getPosition());
+    if (position.isEqual(Point.INFINITY)) break;
+    boundaries.push({
+      position,
+      close: names(iterator.getCloseScopeIds()),
+      open: names(iterator.getOpenScopeIds())
+    });
+    iterator.moveToSuccessor();
+  }
+
+  return { openScopes, boundaries };
+}
+
+// The portion of a `collectBoundaries` result at or before `end`.
+function boundariesThrough(result, end) {
+  return {
+    openScopes: result.openScopes,
+    boundaries: result.boundaries.filter(
+      b => b.position.isLessThanOrEqual(end)
+    )
+  };
+}
 
 function getDisplayText(editor) {
   return editor.displayLayer.getText();

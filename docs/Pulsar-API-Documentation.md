@@ -1,10 +1,6 @@
 ## Classes
 
 <dl>
-<dt><a href="#AtomEnvironment">AtomEnvironment</a></dt>
-<dd><p>Pulsar global for dealing with packages, themes, menus, and the window.</p>
-<p>An instance of this class is always available as the <code>atom</code> global.</p>
-</dd>
 <dt><a href="#Clipboard">Clipboard</a></dt>
 <dd></dd>
 <dt><a href="#SomeClass">SomeClass</a> ⇐ <code>AnotherClass</code></dt>
@@ -217,7 +213,8 @@ style: Exclusively used for the <code>style</code> attribute</p>
 <dt><a href="#beforeEach">beforeEach()</a></dt>
 <dd></dd>
 <dt><a href="#getPath">getPath(spec)</a> ⇒ <code>string</code></dt>
-<dd><p>Returns an absolute path from the given spec.</p>
+<dd><p>Resolves a path spec that may start with a pseudo-drive (e.g., <code>~/dicts</code> or
+<code>config:dicts</code>).</p>
 </dd>
 <dt><a href="#beforeEach">beforeEach()</a></dt>
 <dd></dd>
@@ -250,117 +247,6 @@ various symbol badges.</p>
 <dd></dd>
 </dl>
 
-<a name="AtomEnvironment"></a>
-
-## AtomEnvironment
-Pulsar global for dealing with packages, themes, menus, and the window.
-
-An instance of this class is always available as the `atom` global.
-
-**Kind**: global class  
-
-* [AtomEnvironment](#AtomEnvironment)
-    * [.clipboard](#AtomEnvironment+clipboard) : [<code>Clipboard</code>](#Clipboard)
-    * [.deserializers](#AtomEnvironment+deserializers) : <code>DeserializerManager</code>
-    * [.views](#AtomEnvironment+views) : <code>ViewRegistry</code>
-    * [.notifications](#AtomEnvironment+notifications) : <code>NotificationManager</code>
-    * [.config](#AtomEnvironment+config) : <code>Config</code>
-    * [.keymaps](#AtomEnvironment+keymaps) : <code>KeymapManager</code>
-    * [.tooltips](#AtomEnvironment+tooltips) : <code>TooltipManager</code>
-    * [.commands](#AtomEnvironment+commands) : <code>CommandRegistry</code>
-    * [.grammars](#AtomEnvironment+grammars) : <code>GrammarRegistry</code>
-    * [.styles](#AtomEnvironment+styles) : <code>StyleManager</code>
-    * [.packages](#AtomEnvironment+packages) : <code>PackageManager</code>
-    * [.themes](#AtomEnvironment+themes) : <code>ThemeManager</code>
-    * [.menu](#AtomEnvironment+menu) : <code>MenuManager</code>
-    * [.contextMenu](#AtomEnvironment+contextMenu) : <code>ContextMenuManager</code>
-    * [.project](#AtomEnvironment+project) : <code>Project</code>
-    * [.textEditors](#AtomEnvironment+textEditors) : <code>TextEditorRegistry</code>
-    * [.workspace](#AtomEnvironment+workspace) : <code>Workspace</code>
-    * [.history](#AtomEnvironment+history) : <code>HistoryManager</code>
-    * _Messaging the User_
-        * [.beep()](#AtomEnvironment+beep)
-
-<a name="AtomEnvironment+clipboard"></a>
-
-### atomEnvironment.clipboard : [<code>Clipboard</code>](#Clipboard)
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+deserializers"></a>
-
-### atomEnvironment.deserializers : <code>DeserializerManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+views"></a>
-
-### atomEnvironment.views : <code>ViewRegistry</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+notifications"></a>
-
-### atomEnvironment.notifications : <code>NotificationManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+config"></a>
-
-### atomEnvironment.config : <code>Config</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+keymaps"></a>
-
-### atomEnvironment.keymaps : <code>KeymapManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+tooltips"></a>
-
-### atomEnvironment.tooltips : <code>TooltipManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+commands"></a>
-
-### atomEnvironment.commands : <code>CommandRegistry</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+grammars"></a>
-
-### atomEnvironment.grammars : <code>GrammarRegistry</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+styles"></a>
-
-### atomEnvironment.styles : <code>StyleManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+packages"></a>
-
-### atomEnvironment.packages : <code>PackageManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+themes"></a>
-
-### atomEnvironment.themes : <code>ThemeManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+menu"></a>
-
-### atomEnvironment.menu : <code>MenuManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+contextMenu"></a>
-
-### atomEnvironment.contextMenu : <code>ContextMenuManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+project"></a>
-
-### atomEnvironment.project : <code>Project</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+textEditors"></a>
-
-### atomEnvironment.textEditors : <code>TextEditorRegistry</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+workspace"></a>
-
-### atomEnvironment.workspace : <code>Workspace</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+history"></a>
-
-### atomEnvironment.history : <code>HistoryManager</code>
-**Kind**: instance property of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-<a name="AtomEnvironment+beep"></a>
-
-### atomEnvironment.beep()
-Visually and audibly trigger a beep.
-
-**Kind**: instance method of [<code>AtomEnvironment</code>](#AtomEnvironment)  
-**Category**: Messaging the User  
-**Emits**: <code>event:beep</code>  
 <a name="Clipboard"></a>
 
 ## Clipboard
@@ -678,14 +564,22 @@ This file aims to run some short simple tests against `update.js`. Focusing
 <a name="getPath"></a>
 
 ## getPath(spec) ⇒ <code>string</code>
-Returns an absolute path from the given spec.
+Resolves a path spec that may start with a pseudo-drive (e.g., `~/dicts` or
+`config:dicts`).
 
 **Kind**: global function  
-**Returns**: <code>string</code> - An absolute path of the given spec.  
+**Returns**: <code>string</code> - The resolved path if the spec starts with a known
+   pseudo-drive; otherwise the spec, unchanged. The result isn't
+   necessarily absolute, so callers that need an absolute path should
+   check.  
+**Throws**:
+
+- If the spec uses `project:`, which needs a project context.
+
 
 | Param | Type | Description |
 | --- | --- | --- |
-| spec | <code>string</code> | A path specifier which may be an absolute,    pseudo-drive, or relative path. |
+| spec | <code>string</code> | A path specifier: an absolute path, or a path starting    with a pseudo-drive. |
 
 <a name="beforeEach"></a>
 

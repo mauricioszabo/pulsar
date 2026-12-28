@@ -17,8 +17,6 @@ const ONE_CHAR_FORWARD_TRAVERSAL = Object.freeze(Point(0, 1));
 const FEATURE_ASYNC_INDENT = true;
 const FEATURE_ASYNC_PARSE = true;
 
-const LINE_LENGTH_LIMIT_FOR_HIGHLIGHTING = 10000;
-
 // How many milliseconds we can spend on synchronous re-parses (for indentation
 // purposes) in a given transaction before we fall back to asynchronous
 // indentation instead. Only comes into play when async indentation is enabled.
@@ -26,6 +24,45 @@ const REPARSE_BUDGET_PER_TRANSACTION_MILLIS = 10
 
 const PARSE_JOB_LIMIT_MICROS = 3000;
 const PARSERS_IN_USE = new Set();
+
+// When we need to know whether a row is foldable and the answer isn't cached,
+// we run a single `folds.scm` query over the chunk of this many buffer rows
+// that contains it, then cache the answer for every row in the chunk. Also
+// used as the window size when scanning forward for a `@fold.end`.
+const FOLD_CACHE_CHUNK_ROWS = 256;
+
+// A layer finds and applies injections for a long range in batches, yielding
+// to the event loop in between (see `LanguageLayer#_populateInjectionsInBatches`).
+// This is how long a batch may run before it yields. A frame at 60Hz lasts
+// 16.7ms, and the editor needs part of that to render and to handle input;
+// staying well under it keeps a whole-buffer injections pass from dropping
+// frames.
+const INJECTION_TASK_BUDGET_MS = 8;
+
+// Injections for ranges longer than this many characters are found in batches
+// (see above), querying the tree in windows of this many characters. A window
+// is the smallest unit of query work, so it should take well under
+// `INJECTION_TASK_BUDGET_MS`; on a large JavaScript file, querying 128K
+// characters takes about 4–5ms.
+//
+// We count characters rather than rows because a query's cost tracks how much
+// of the tree it covers. A minified file has few rows but many nodes; a file
+// with no newlines has just one row.
+const INJECTION_BATCH_CHARS = 128 * 1024;
+
+// The most characters we hand to Tree-sitter per call of a parse callback.
+// The parser asks for more text whenever it runs off the end of a chunk, so
+// any non-empty chunk is valid; this only trades callback frequency against
+// wasted copying. (`web-tree-sitter` copies up to ~5,120 UTF-16 code units of
+// whatever we return into WASM memory, one at a time, on every call — even if
+// the lexer resets and discards most of the chunk.)
+const PARSE_CALLBACK_CHUNK_CHARS = 1024;
+
+// How much of the current buffer text `readCurrentText` fetches at a time.
+// Reads after a parse (e.g., `node.text` for query predicates) mostly move
+// forward through the buffer in small steps, so we fetch one window with a
+// single native call and answer most reads with a `slice`.
+const TEXT_WINDOW_CHARS = 64 * 1024;
 
 const FUNCTION_TRUE = () => true;
 
@@ -74,9 +111,9 @@ function resolveNodeDescriptor(node, descriptor) {
 function resolveNodePosition(node, descriptor) {
   let parts = descriptor.split('.');
   let lastPart = parts.pop();
-  let result = parts.length === 0 ?
-    node :
-    resolveNodeDescriptor(node, parts.join('.'));
+  let result = parts.length === 0
+    ? node
+    : resolveNodeDescriptor(node, parts.join('.'));
   if (!result) { return null; }
   return result[lastPart];
 }
@@ -199,6 +236,7 @@ class WASMTreeSitterLanguageMode {
     this.grammar = grammar;
     this.config = config ?? atom.config;
     this.grammarRegistry = grammars;
+    this.destroyed = false;
 
     this.syncTimeoutMicros = syncTimeoutMicros ?? PARSE_JOB_LIMIT_MICROS;
     this.useAsyncParsing = FEATURE_ASYNC_PARSE;
@@ -207,6 +245,19 @@ class WASMTreeSitterLanguageMode {
     this.currentTransactionReparseBudgetMs = undefined;
 
     this.injectionsMarkerLayer = buffer.addMarkerLayer();
+
+    // Holds the ranges of in-progress and abandoned batched injection passes
+    // (see `LanguageLayer#_populateInjectionsInBatches`), so that those ranges
+    // move with edits.
+    this.pendingInjectionsMarkerLayer = buffer.addMarkerLayer();
+
+    // How long a batch of injection work may run before it yields; see
+    // `INJECTION_TASK_BUDGET_MS`. (Specs set it to `0` to force a yield at
+    // every opportunity.)
+    this.injectionTaskBudgetMs = INJECTION_TASK_BUDGET_MS;
+
+    // A cached window of the current buffer text; see `readCurrentText`.
+    this.textWindow = null;
 
     this.rootScopeDescriptor = new ScopeDescriptor({
       scopes: [grammar.scopeName]
@@ -269,22 +320,49 @@ class WASMTreeSitterLanguageMode {
 
     this.ready = this.grammar.getLanguage()
       .then(language => {
+        // This language mode may have been destroyed while the language was
+        // loading. If so, we shouldn't create anything that would need to be
+        // cleaned up.
+        if (this.destroyed) { return; }
         this.rootLanguage = language;
         this.rootLanguageLayer = new LanguageLayer(null, this, grammar, 0);
         return this.getOrCreateParserForLanguage(language);
       })
-      .then(() => this.rootLanguageLayer.update(null, { id: 0 }))
+      .then(() => this.rootLanguageLayer?.update(null, { id: 0 }))
+      .then(shouldEndTransaction => {
+        // If the buffer was edited while this initial update was in progress,
+        // that edit's own update returned `false` and this update adopted it.
+        // Settle that transaction here, as `bufferDidFinishTransaction` would
+        // have; otherwise `atTransactionEnd` waits until the next edit.
+        if (shouldEndTransaction && this.resolveNextTransaction) {
+          this.didFinishRootLayerUpdate(true);
+        }
+      })
       .then(() => this.emitter.emit('did-tokenize'));
   }
 
   destroy() {
+    this.destroyed = true;
+    // A destroyed language mode will never finish another transaction, so
+    // release anyone waiting on the current one.
+    this.resolveNextTransactionPromise();
+    this.textWindow = null;
+    this.isFoldableCache = [];
     let layers = this.getAllLanguageLayers();
     for (let layer of layers) {
-      layer?.destroy();
+      let description = '';
+      try {
+        description = layer?.inspect();
+        layer?.destroy();
+      } catch (err) {
+        console.error('Error destroying layer:', description, err);
+      }
     }
     this.injectionsMarkerLayer?.destroy();
+    this.pendingInjectionsMarkerLayer?.destroy();
     this.rootLanguageLayer = null;
     this.subscriptions?.dispose();
+    this.emitter.dispose();
 
     // Clean up all `Parser` instances created during the lifetime of this
     // buffer.
@@ -332,6 +410,8 @@ class WASMTreeSitterLanguageMode {
   }
 
   bufferDidChange(change) {
+    // Any change makes the cached window of buffer text stale.
+    this.textWindow = null;
     if (!this.rootLanguageLayer) { return; }
 
     let { oldRange, newRange, oldText, newText } = change;
@@ -374,7 +454,6 @@ class WASMTreeSitterLanguageMode {
     for (const marker of this.injectionsMarkerLayer.getMarkers()) {
       marker.languageLayer.handleTextChange(edit, oldText, newText);
     }
-    this.cachedCurrentBufferText = this.buffer.getText();
   }
 
   bufferDidFinishTransaction({ changes }) {
@@ -391,46 +470,47 @@ class WASMTreeSitterLanguageMode {
     }
 
     this.rootLanguageLayer.update(null, { id }).then(shouldEndTransaction => {
-      if (shouldEndTransaction) {
-        this.lastTransactionEditedRange = this.rootLanguageLayer?.lastTransactionEditedRange;
-        this.lastTransactionChangeCount = this.transactionChangeCount;
-        this.lastTransactionAutoIndentRequests = this.autoIndentRequests;
-      }
-
-      // The editor is going to ask if a number of on-screen lines are now
-      // foldable. This would ordinarly trigger a number of `folds.scm` queries
-      // — one per line. But since we know they're coming, we can run a single
-      // capture query over the whole range.
-      for (let { newRange } of changes) {
-        this.prefillFoldCache(newRange);
-      }
-
-      let allLayers = this.getAllInjectionLayers();
-      for (let layer of allLayers) {
-        // Either the tree got re-parsed — and it's now up-to-date — or it
-        // didn't, which means that the edits in the tree did not affect the
-        // layer's contents. Either way, the tree is safe to use. (This is part
-        // of why we keep a separate boolean instead of checking the tree
-        // directly — we have a looser definition of "clean.")
-        layer.treeIsDirty = false;
-
-        // If this layer didn't get updated, then it didn't need to, and the
-        // edits made in the last transaction are no longer relevant.
-        layer.editedRange = null;
-      }
-
-      // At this point, all trees are safely re-parsed, including those of
-      // injection layers. So we can proceed with any actions that were waiting
-      // on a clean tree.
-      if (shouldEndTransaction) {
-        this.resolveNextTransactionPromise();
-        this.transactionChangeCount = 0;
-        this.autoIndentRequests = 0;
-        // Since a new transaction is starting, we can reset our reparse
-        // budget.
-        this.currentTransactionReparseBudgetMs = this.transactionReparseBudgetMs;
-      }
+      this.didFinishRootLayerUpdate(shouldEndTransaction);
     });
+  }
+
+  // Called when an update of the root layer finishes. `shouldEndTransaction`
+  // is `true` when that update owned the current transaction (possibly having
+  // adopted later ones whose own updates returned `false`); in that case we
+  // settle the transaction so that `atTransactionEnd` can resolve.
+  didFinishRootLayerUpdate(shouldEndTransaction) {
+    if (this.destroyed) { return; }
+    if (shouldEndTransaction) {
+      this.lastTransactionEditedRange = this.rootLanguageLayer?.lastTransactionEditedRange;
+      this.lastTransactionChangeCount = this.transactionChangeCount;
+      this.lastTransactionAutoIndentRequests = this.autoIndentRequests;
+    }
+
+    let allLayers = this.getAllInjectionLayers();
+    for (let layer of allLayers) {
+      // Either the tree got re-parsed — and it's now up-to-date — or it
+      // didn't, which means that the edits in the tree did not affect the
+      // layer's contents. Either way, the tree is safe to use. (This is part
+      // of why we keep a separate boolean instead of checking the tree
+      // directly — we have a looser definition of "clean.")
+      layer.treeIsDirty = false;
+
+      // If this layer didn't get updated, then it didn't need to, and the
+      // edits made in the last transaction are no longer relevant.
+      layer.editedRange = null;
+    }
+
+    // At this point, all trees are safely re-parsed, including those of
+    // injection layers. So we can proceed with any actions that were waiting
+    // on a clean tree.
+    if (shouldEndTransaction) {
+      this.resolveNextTransactionPromise();
+      this.transactionChangeCount = 0;
+      this.autoIndentRequests = 0;
+      // Since a new transaction is starting, we can reset our reparse
+      // budget.
+      this.currentTransactionReparseBudgetMs = this.transactionReparseBudgetMs;
+    }
   }
 
   // Invalidate fold caches for the rows touched by the given range.
@@ -440,11 +520,12 @@ class WASMTreeSitterLanguageMode {
   // without affecting syntax highlighting.
   emitFoldUpdate(range) {
     const startRow = range.start.row;
-    const endRow = range.end.row;
-    for (let row = startRow; row < endRow; row++) {
-      this.isFoldableCache[row] = undefined;
+    // The range's last row is touched unless the range ends at its very start.
+    let endRow = range.end.column === 0 ? range.end.row : range.end.row + 1;
+    endRow = Math.min(endRow, this.isFoldableCache.length);
+    if (endRow > startRow) {
+      this.isFoldableCache.fill(undefined, startRow, endRow);
     }
-    this.prefillFoldCache(range);
   }
 
   emitRangeUpdate(range) {
@@ -525,21 +606,6 @@ class WASMTreeSitterLanguageMode {
   // details of the legacy Tree-sitter system.
   parseCompletePromise() {
     return this.atTransactionEnd();
-  }
-
-  prefillFoldCache(range) {
-    this.rootLanguageLayer?.foldResolver?.prefillFoldCache(range);
-
-    let markers = this.injectionsMarkerLayer.findMarkers({
-      intersectsRange: range
-    });
-
-    for (let marker of markers) {
-      let { foldResolver } = marker.languageLayer;
-      if (!foldResolver) { continue; }
-      foldResolver.reset();
-      foldResolver.prefillFoldCache(range);
-    }
   }
 
   grammarForLanguageString(languageString) {
@@ -774,6 +840,25 @@ class WASMTreeSitterLanguageMode {
     return point;
   }
 
+  // Text for Tree-sitter's input callback, read from the buffer as it is now.
+  // Trees keep their parse callback and use it for `node.text` (and so for
+  // query predicates), which must see current text even on a dirty tree.
+  //
+  // Answers from a cached window of text (see `TEXT_WINDOW_CHARS`), which
+  // `bufferDidChange` discards. A read near the window's end may return fewer
+  // characters than usual; that's fine, since callers ask again from where the
+  // text stopped. Only an empty string means the end of the buffer.
+  readCurrentText(index) {
+    let w = this.textWindow;
+    if (!w || index < w.start || index >= w.start + w.text.length) {
+      let text = this.buffer.getTextFromCharacterIndex(index, TEXT_WINDOW_CHARS);
+      if (text === '') { return ''; }
+      w = this.textWindow = { start: index, text };
+    }
+    let offset = index - w.start;
+    return w.text.slice(offset, offset + PARSE_CALLBACK_CHUNK_CHARS);
+  }
+
   // Private: Parse the buffer with the given language.
   //
   // Will try to parse synchronously, but will go async if the time budget for
@@ -791,7 +876,14 @@ class WASMTreeSitterLanguageMode {
   // Returns either a {Tree} (if parsing was able to be achieved synchronously)
   // or a {Promise} that eventually resolves with a {Tree}.
   //
-  parseAsync(language, oldTree, includedRanges, { tag = null } = {}) {
+  parseAsync(language, oldTree, includedRanges, { tag = null, isCancelled = null } = {}) {
+    // A layer's first update waits for its language to load, so it can start
+    // after the language mode (or the layer) is destroyed. Resolve to `null`,
+    // as a cancelled parse does; callers expect a promise or a tree.
+    if (this.destroyed || isCancelled?.()) {
+      return Promise.resolve(null);
+    }
+
     let devMode = atom.inDevMode();
     let parser = this.getOrCreateParserForLanguage(language);
     parser.reset();
@@ -820,23 +912,27 @@ class WASMTreeSitterLanguageMode {
     // the value constant until the parse is done, at which point we can
     // consult the latest version of the buffer text for the purpose of
     // accurate captures.
-    let parseDone = false;
-    let text = this.buffer.getText();
-    this.cachedCurrentBufferText = text;
-    let callback = (index, _, endIndex) => {
-      // Stick with a frozen copy of the text at parse time… until parsing is
-      // done, at which point we should use the latest buffer text.
-      let currentText = parseDone ? this.cachedCurrentBufferText : text;
-      return currentText.slice(index, endIndex);
+    //
+    // A snapshot freezes it without copying the whole buffer.
+    let snapshot = this.buffer.createTextSnapshot();
+
+    // `web-tree-sitter` calls this with `(index, position)` only.
+    let callback = (index) => {
+      // If a snapshot is present, use it; if not, then parsing is done, and we
+      // should read from the live buffer.
+      if (!snapshot) { return this.readCurrentText(index); }
+      // The buffer was destroyed mid-parse; end the input.
+      if (snapshot.isDestroyed()) { return ''; }
+      return snapshot.getTextFromCharacterIndex(index, PARSE_CALLBACK_CHUNK_CHARS);
     };
-    let progressCallback = makeProgressCallback(this.syncTimeoutMicros);
 
     let tree;
     // eslint-disable-next-line no-unused-vars
     let batchCount = 0;
 
     const cleanup = () => {
-      parseDone = true;
+      snapshot?.destroy();
+      snapshot = null;
       if (devMode && tag) {
         console.timeEnd(tag);
         if (batchCount > 0) {
@@ -849,7 +945,10 @@ class WASMTreeSitterLanguageMode {
     if (devMode && tag) { console.time(tag); }
 
     // Attempt a synchronous parse.
-    tree = parser.parse(callback, oldTree, { includedRanges, progressCallback });
+    tree = parser.parse(callback, oldTree, {
+      includedRanges,
+      progressCallback: makeProgressCallback(this.syncTimeoutMicros)
+    });
 
     // The tree can be `null` if we never set a language on the `Parser`
     // instance — but we definitely did that. So if it's `null` after calling
@@ -882,10 +981,23 @@ class WASMTreeSitterLanguageMode {
         // we're doing now, so it might also be worth it to increase X.
         //
         const parseJob = () => {
+          // This language mode, or the language layer associated with this
+          // parse, may have been deleted in between batches. If so, the parser
+          // and/or `oldTree` may already be deleted, so stop before touching
+          // either.
+          if (this.destroyed || isCancelled?.()) {
+            cleanup();
+            resolve(null);
+            return;
+          }
           try {
             batchCount++;
-            tree = parser.parse(callback, oldTree, { includedRanges, progressCallback });
+            tree = parser.parse(callback, oldTree, {
+              includedRanges,
+              progressCallback: makeProgressCallback(this.syncTimeoutMicros)
+            });
           } catch (err) {
+            cleanup();
             return reject(err);
           }
 
@@ -919,12 +1031,7 @@ class WASMTreeSitterLanguageMode {
     let parser = this.getOrCreateParserForLanguage(language);
     parser.reset();
 
-    let text = this.buffer.getText();
-    this.cachedCurrentBufferText = text;
-    let callback = (index, _, endIndex) => {
-      let currentText = this.cachedCurrentBufferText;
-      return currentText.slice(index, endIndex);
-    };
+    let callback = (index) => this.readCurrentText(index);
 
     if (devMode && tag) { console.time(tag); }
     const result = parser.parse(callback, oldTree, { includedRanges });
@@ -934,7 +1041,7 @@ class WASMTreeSitterLanguageMode {
   }
 
   get tree() {
-    return this.rootLanguageLayer?.tree
+    return this.rootLanguageLayer?.tree;
   }
 
   /*
@@ -1105,17 +1212,38 @@ class WASMTreeSitterLanguageMode {
   /*
   Section - Folds
   */
+  // Returns the innermost fold range that contains `point`, or `null`.
+  //
+  // We find it by moving backwards from `point` until we find a row whose fold
+  // contains it. Rather than look up one row at a time, we look up a whole
+  // chunk of rows at a time — first the chunk containing `point`, then the
+  // chunk before it, and so on.
   getFoldableRangeContainingPoint(point) {
+    if (!this.tokenized) { return null; }
     point = this.buffer.clipPosition(point);
-    if (point.column >= this.buffer.lineLengthForRow(point.row)) {
-      let fold = this.getFoldRangeForRow(point.row);
-      if (fold) { return fold; }
-    }
+    let pointChunkIndex = Math.floor(point.row / FOLD_CACHE_CHUNK_ROWS);
 
-    // Move backwards until we find a fold range containing this row.
-    for (let row = point.row - 1; row >= 0; row--) {
-      let range = this.getFoldRangeForRow(row);
-      if (range && range.containsPoint(point)) { return range; }
+    for (let chunkIndex = pointChunkIndex; chunkIndex >= 0; chunkIndex--) {
+      if (this.foldChunkIsKnownToBeEmpty(chunkIndex)) { continue; }
+      let ranges = this.getFoldRangesForChunk(chunkIndex);
+      this.recordFoldabilityForChunk(chunkIndex, ranges);
+
+      let { startRow, endRow } = this.rowsForFoldChunk(chunkIndex);
+      let row = endRow - 1;
+      if (chunkIndex === pointChunkIndex) {
+        // A fold starts at the end of its row, so the fold on `point`'s own
+        // row contains `point` only when `point` is at the end of that row.
+        if (point.column >= this.buffer.lineLengthForRow(point.row)) {
+          let fold = ranges.get(point.row);
+          if (fold) { return fold; }
+        }
+        row = point.row - 1;
+      }
+
+      for (; row >= startRow; row--) {
+        let range = ranges.get(row);
+        if (range && range.containsPoint(point)) { return range; }
+      }
     }
 
     return null;
@@ -1200,18 +1328,108 @@ class WASMTreeSitterLanguageMode {
       return !!this.isFoldableCache[row];
     }
 
-    let range = this.getFoldRangeForRow(row);
+    // We can't know about folds until we're able to load the folds query, and
+    // we shouldn't cache anything until then.
+    if (!this.tokenized) { return false; }
 
-    // Don't bother to cache this result before we're able to load the folds
-    // query.
-    if (this.tokenized) {
-      // We can easily keep track of _if_ this row is foldable, even if edits
-      // to the buffer end up moving this row around. But we don't bother to
-      // cache the actual _range_ because it'd just get stale once the buffer
-      // is edited. Better to wait and look it up when it's needed.
-      this.isFoldableCache[row] = !!range;
+    // We can easily keep track of _if_ a row is foldable, even if edits to
+    // the buffer end up moving the row around. But we don't bother to cache
+    // the actual _range_ because it'd just get stale once the buffer is
+    // edited. Better to wait and look it up when it's needed.
+    this.fillFoldCacheForChunkContainingRow(row);
+    return !!this.isFoldableCache[row];
+  }
+
+  // The editor asks about rows in roughly sequential order as it renders the
+  // gutter, so one query per chunk saves us from running one query per row.
+  fillFoldCacheForChunkContainingRow(row) {
+    let chunkIndex = Math.floor(row / FOLD_CACHE_CHUNK_ROWS);
+    this.recordFoldabilityForChunk(
+      chunkIndex,
+      this.getFoldRangesForChunk(chunkIndex)
+    );
+  }
+
+  // Records in `isFoldableCache` whether each row in a chunk is foldable,
+  // given the chunk's fold ranges from `getFoldRangesForChunk`.
+  recordFoldabilityForChunk(chunkIndex, ranges) {
+    let { startRow, endRow } = this.rowsForFoldChunk(chunkIndex);
+    for (let row = startRow; row < endRow; row++) {
+      this.isFoldableCache[row] = ranges.has(row);
     }
-    return !!range;
+  }
+
+  // Whether `isFoldableCache` already says that no row in a chunk is
+  // foldable.
+  foldChunkIsKnownToBeEmpty(chunkIndex) {
+    let { startRow, endRow } = this.rowsForFoldChunk(chunkIndex);
+    for (let row = startRow; row < endRow; row++) {
+      if (this.isFoldableCache[row] !== false) { return false; }
+    }
+    return true;
+  }
+
+  // Returns the first row (inclusive) and last row (exclusive) of the chunk of
+  // `FOLD_CACHE_CHUNK_ROWS` buffer rows with the given index.
+  rowsForFoldChunk(chunkIndex) {
+    let startRow = chunkIndex * FOLD_CACHE_CHUNK_ROWS;
+    let endRow = Math.min(
+      startRow + FOLD_CACHE_CHUNK_ROWS,
+      this.buffer.getLastRow() + 1
+    );
+    return { startRow, endRow };
+  }
+
+  // Returns a {Map} from row number to fold range for every row in the given
+  // chunk that begins a fold. Runs one `folds.scm` query per language layer
+  // present in the chunk.
+  //
+  // Follows the same rules as `getFoldRangeForRow`: an injection layer gets a
+  // say on a row only if it's present at the end of that row, and when more
+  // than one layer has a fold on a row, the deepest layer wins.
+  getFoldRangesForChunk(chunkIndex) {
+    let { startRow, endRow } = this.rowsForFoldChunk(chunkIndex);
+    let start = new Point(startRow, 0);
+    let end = endRow > this.buffer.getLastRow()
+      ? this.buffer.getEndPosition()
+      : new Point(endRow, 0);
+
+    let result = this.rootLanguageLayer?.foldResolver?.getFoldRangesInRange(start, end) ??
+      new Map();
+
+    let rangesByLayer = new Map();
+    let markers = this.injectionsMarkerLayer.findMarkers({
+      intersectsRange: new Range(start, end)
+    });
+    for (let marker of markers) {
+      let layer = marker.languageLayer;
+      if (!layer?.foldResolver) { continue; }
+      let ranges = layer.foldResolver.getFoldRangesInRange(start, end);
+      if (ranges.size > 0) { rangesByLayer.set(layer, ranges); }
+    }
+
+    let injectedRows = new Set();
+    for (let ranges of rangesByLayer.values()) {
+      for (let row of ranges.keys()) { injectedRows.add(row); }
+    }
+
+    for (let row of injectedRows) {
+      let point = new Point(row, this.buffer.lineLengthForRow(row));
+      let leadingCandidate = null;
+      // Same order as in `getFoldRangeForRow`, so that ties between layers of
+      // equal depth go the same way.
+      for (let layer of this.injectionLayersAtPoint(point)) {
+        let candidateFold = rangesByLayer.get(layer)?.get(row);
+        if (!candidateFold) { continue; }
+        if (!leadingCandidate || layer.depth > leadingCandidate.depth) {
+          leadingCandidate = { fold: candidateFold, depth: layer.depth };
+        }
+      }
+      // Any injection layer is deeper than the root layer.
+      if (leadingCandidate) { result.set(row, leadingCandidate.fold); }
+    }
+
+    return result;
   }
 
   getFoldRangeForRow(row) {
@@ -1713,8 +1931,16 @@ class FoldResolver {
     this.buffer = buffer;
     this.layer = layer;
 
+    // The boundaries from the most recent `folds.scm` query made on behalf of
+    // a caller that wants to know about a specific range of rows.
     this.boundaries = null;
-    this.boundariesStartingPosition = null;
+    this.boundariesRange = null;
+
+    // The boundaries from the most recent window queried by
+    // `resolveRangeForDividedFold`. Kept separately so that scanning ahead
+    // for a `@fold.end` doesn't evict the boundaries above.
+    this.scanBoundaries = null;
+    this.scanBoundariesRange = null;
   }
 
   // Retrieve the first valid fold range for this row in this language layer —
@@ -1798,11 +2024,42 @@ class FoldResolver {
     return results;
   }
 
+  // Returns a {Map} from row number to fold range for each row within
+  // `start`–`end` (exclusive) that begins a valid fold in this language layer.
+  // As in `getFoldRangeForRow`, each row gets the first valid fold that starts
+  // on it. Uses one query for the whole range.
+  getFoldRangesInRange(start, end) {
+    let ranges = new Map();
+    if (!this.layer.tree || !this.layer.queries.foldsQuery) { return ranges; }
+    let tree = this.layer.getOrParseTree({ force: false });
+    let iterator = this.getOrCreateBoundariesIterator(tree.rootNode, start, end);
+
+    while (iterator?.key) {
+      if (comparePoints(iterator.key.position, end) >= 0) { break; }
+      let { row } = iterator.key.position;
+      if (!ranges.has(row)) {
+        let capture = iterator.value;
+        let range = null;
+        if (capture.name === 'fold') {
+          range = this.resolveRangeForSimpleFold(capture);
+        } else if (capture.name === 'fold.start') {
+          range = this.resolveRangeForDividedFold(capture);
+        }
+        if (this.isValidFold(range)) { ranges.set(row, range); }
+      }
+      iterator.next();
+    }
+
+    return ranges;
+  }
+
   // Invalidates the fold resolver's cached boundary data in response to a
   // change in the document.
   reset() {
     this.boundaries = null;
     this.boundariesRange = null;
+    this.scanBoundaries = null;
+    this.scanBoundariesRange = null;
   }
 
   canReuseBoundaries(start, end) {
@@ -1812,28 +2069,60 @@ class FoldResolver {
     );
   }
 
-  prefillFoldCache(range) {
-    if (!this.layer.tree || !this.layer.queries.foldsQuery) { return; }
-    this.getOrCreateBoundariesIterator(
-      this.layer.tree.rootNode,
-      range.start,
-      range.end
-    );
+  // Whether the captures in a cached red-black tree of boundaries are still
+  // fresh, judging by the first capture at or after `start`.
+  boundariesAreFresh(boundaries, start) {
+    let result = boundaries.ge(start);
+    // If this node still exists, we have a fresh tree. If not, these captures
+    // were executed against a tree that's no longer valid, so we can't inspect
+    // them, and we should proceed with a new folds query.
+    return !!result?.value?.node?.tree?.rootNode;
+  }
+
+  // Returns `{ boundaries, range }` for whichever cached red-black tree of
+  // boundaries is fresh and covers `point`, or `null` if neither does.
+  //
+  // `point` must fall _before_ the end of the returned range, so that a caller
+  // scanning forward from `point` is guaranteed to make progress.
+  findCachedBoundariesContaining(point) {
+    let candidates = [
+      [this.boundaries, this.boundariesRange],
+      [this.scanBoundaries, this.scanBoundariesRange]
+    ];
+    for (let [boundaries, range] of candidates) {
+      if (!range) { continue; }
+      if (comparePoints(range.start, point) > 0) { continue; }
+      if (comparePoints(point, range.end) >= 0) { continue; }
+      if (!this.boundariesAreFresh(boundaries, point)) { continue; }
+      return { boundaries, range };
+    }
+    return null;
   }
 
   getOrCreateBoundariesIterator(rootNode, start, end) {
     if (!this.layer.tree || !this.layer.queries.foldsQuery) { return null; }
-    if (this.canReuseBoundaries(start, end)) {
-      let result = this.boundaries.ge(start);
-      // Are the captures from this cached red-black-tree still fresh?
-      if (result?.value?.node?.tree?.rootNode) {
-        // If this node still exists, we have a fresh tree. If not, these
-        // captures were executed against a tree that's no longer valid, so we
-        // can't inspect them, and we should proceed with a new folds query.
-        return result;
-      }
+    return this.getBoundaries(rootNode, start, end).ge(start);
+  }
+
+  // Returns a red-black tree of fold boundaries covering `start`–`end`,
+  // reusing the cached tree if it covers that range and is still fresh.
+  getBoundaries(rootNode, start, end) {
+    if (
+      this.canReuseBoundaries(start, end) &&
+      this.boundariesAreFresh(this.boundaries, start)
+    ) {
+      return this.boundaries;
     }
 
+    let boundaries = this.buildBoundaries(rootNode, start, end);
+    this.boundaries = boundaries;
+    this.boundariesRange = new Range(start, end);
+    return boundaries;
+  }
+
+  // Runs a `folds.scm` query over `start`–`end` and returns its captures as a
+  // red-black tree of fold boundaries.
+  buildBoundaries(rootNode, start, end) {
     let scopeResolver = this.layer.scopeResolver;
     scopeResolver.reset();
 
@@ -1886,46 +2175,75 @@ class FoldResolver {
 
     scopeResolver.reset();
 
-    this.boundaries = boundaries;
-    this.boundariesRange = new Range(start, end);
-
-    return boundaries.ge(start);
+    return boundaries;
   }
 
-  // Given a `@fold.start` capture, queries the rest of the layer's extent to
-  // find a matching `@fold.end`.
+  // Given a `@fold.start` capture, scans forward through the layer's extent
+  // to find a matching `@fold.end`.
+  //
+  // We scan in windows and stop as soon as we find the match, which is usually
+  // close by. Where a cached set of boundaries covers the start of a window,
+  // we scan through it without a new query; this is the common case, since
+  // our caller is typically iterating through those same boundaries. Beyond
+  // that, we query windows of `FOLD_CACHE_CHUNK_ROWS` rows at a time rather
+  // than query the entire rest of the layer up front.
   resolveRangeForDividedFold(capture) {
     let { name } = capture;
     let key = this.keyForDividedFold(capture);
     if (name !== 'fold.start') { return null; }
 
     let extent = this.layer.getExtent();
-
-    let iterator = this.getOrCreateBoundariesIterator(
-      this.layer.tree.rootNode,
-      key.position,
-      extent.end
-    );
+    let rootNode = this.layer.tree.rootNode;
 
     let depth = 0;
     let matchedEndCapture = null;
+    let windowStart = Point.fromObject(key.position);
 
-    while (iterator.key && comparePoints(iterator.key.position, extent.end) <= 0) {
-      let { name, node } = iterator.value;
-      let isSelf = node.id === capture.node.id;
-      if (name === 'fold.end' && !isSelf) {
-        if (depth === 0) {
-          matchedEndCapture = iterator.value;
-          break;
-        } else {
-          depth--;
-        }
-      } else if (name === 'fold.start' && !isSelf) {
-        // A later `fold.start` has occurred, so the next `fold.end` will pair
-        // with it, not with ours.
-        depth++;
+    while (comparePoints(windowStart, extent.end) <= 0) {
+      let boundaries, windowEnd;
+      let cached = this.findCachedBoundariesContaining(windowStart);
+      if (cached) {
+        boundaries = cached.boundaries;
+        windowEnd = comparePoints(cached.range.end, extent.end) < 0 ?
+          cached.range.end :
+          extent.end;
+      } else {
+        let windowEndRow = windowStart.row + FOLD_CACHE_CHUNK_ROWS;
+        windowEnd = windowEndRow > extent.end.row ?
+          extent.end :
+          new Point(windowEndRow, 0);
+        boundaries = this.buildBoundaries(rootNode, windowStart, windowEnd);
+        this.scanBoundaries = boundaries;
+        this.scanBoundariesRange = new Range(windowStart, windowEnd);
       }
-      iterator.next();
+      let isLastWindow = comparePoints(windowEnd, extent.end) >= 0;
+
+      // Each capture is keyed by its start position, so it shows up only in
+      // the window where it starts. The last window includes its endpoint.
+      let iterator = boundaries.ge(windowStart);
+
+      while (iterator.key) {
+        let cmp = comparePoints(iterator.key.position, windowEnd);
+        if (cmp > 0 || (cmp === 0 && !isLastWindow)) { break; }
+        let { name, node } = iterator.value;
+        let isSelf = node.id === capture.node.id;
+        if (name === 'fold.end' && !isSelf) {
+          if (depth === 0) {
+            matchedEndCapture = iterator.value;
+            break;
+          } else {
+            depth--;
+          }
+        } else if (name === 'fold.start' && !isSelf) {
+          // A later `fold.start` has occurred, so the next `fold.end` will
+          // pair with it, not with ours.
+          depth++;
+        }
+        iterator.next();
+      }
+
+      if (matchedEndCapture || isLastWindow) { break; }
+      windowStart = windowEnd;
     }
 
     // There's no guarantee that a matching `@fold.end` will even appear, so if
@@ -2137,47 +2455,51 @@ class HighlightIterator {
     return `[HighlightIterator id=${this.id} iterators=${this.iterators?.length ?? 0}]`;
   }
 
-  seek(start, endRow) {
+  // Seek to `start` and prepare to report boundaries up to `endRowOrPosition`.
+  //
+  // The second argument can be either:
+  //
+  // * a {Point} (or point-like object) describing the exact buffer position at
+  //   which highlighting can stop; or
+  // * (legacy) a {Number} describing a buffer row — in which case we highlight
+  //   through the end of that row, however long it is.
+  seek(start, endRowOrPosition) {
     if (!(start instanceof Point)) {
       start = Point.fromObject(start, true);
     }
     let { buffer, rootLanguageLayer } = this.languageMode;
     if (!rootLanguageLayer) { return []; }
 
-    if (!endRow) {
+    let end;
+    if (endRowOrPosition == null) {
       // Creative consumers of `HighlightIterator` exist in the wild; some of
       // them expect the `TextMateHighlightIterator::seek` signature that needs
       // only a starting position.
       //
-      // So if `endRow` isn’t specified, we should assume it wants to go to the
-      // end of the buffer. This is why `endRow` defaults to `Infinity`. It
-      // will get clipped to the end of the buffer or the end of the language
-      // layer as appropriate.
+      // So if no end is specified, we should assume it wants to go to the end
+      // of the buffer. It will get clipped to the end of the language layer
+      // as appropriate.
       //
       // This can theoretically get very costly — but it'd be the consumer's
       // fault for using a private API and not doing its own chunking.
-      endRow = buffer.getEndPosition().row
+      end = buffer.getEndPosition();
+    } else if (typeof endRowOrPosition === 'number') {
+      // Interpret a bare reference to a row N to mean "the end of buffer row
+      // N." `TextBuffer` knows not to do this anymore (because nothing limits
+      // the length of a buffer row) but the caveat above about creative API
+      // consumers applies just as much here.
+      end = buffer.clipPosition(new Point(endRowOrPosition, Infinity));
+    } else {
+      // Assume we've been given a `Point`. We won't be asked to provide
+      // highlighting information beyond this point.
+      end = buffer.clipPosition(Point.fromObject(endRowOrPosition, true));
     }
-
-    let end = {
-      row: endRow,
-      column: buffer.lineLengthForRow(endRow)
-    };
 
     this.end = end;
     this.iterators = [];
 
-    if (Math.max(start.column, end.column) > LINE_LENGTH_LIMIT_FOR_HIGHLIGHTING) {
-      return [];
-    }
-
     let injectionMarkers = this.languageMode.injectionsMarkerLayer.findMarkers(
-      {
-        intersectsRange: new Range(
-          start,
-          new Point(endRow + 1, 0)
-        )
-      }
+      { intersectsRange: new Range(start, end) }
     );
 
     injectionMarkers.sort((a, b) => {
@@ -2208,14 +2530,14 @@ class HighlightIterator {
     // already open scopes) that retains information about where each open
     // scope was opened, because we'll need that information in a moment.
     //
-    let [result, openScopes] = iterator.seek(start, endRow);
+    let [result, openScopes] = iterator.seek(start, end);
 
     if (rootLanguageLayer?.tree?.rootNode.hasChanges) {
       // The tree is dirty. We should keep going — if we stop now, then the
       // user will see a flash of unhighlighted text over this whole range. But
       // we should also schedule a re-highlight at the end of the transaction,
       // once the tree will be clean again.
-      let range = new Range(start, iterator._getEndPosition(endRow));
+      let range = new Range(start, iterator._getEndPosition(end));
       this.languageMode.atTransactionEnd().then(() => {
         this.languageMode.emitRangeUpdate(range);
       });
@@ -2235,7 +2557,7 @@ class HighlightIterator {
     // open scopes, removing any that aren't their layer's base language scope.
     for (const marker of injectionMarkers) {
       const iterator = marker.languageLayer.buildHighlightIterator();
-      let [result, openScopes] = iterator.seek(start, endRow);
+      let [result, openScopes] = iterator.seek(start, end);
 
       // Just as with the root layer, any injection layer may need to add to
       // the list of open scopes whether or not they need to mark anything
@@ -2477,19 +2799,12 @@ class LayerHighlightIterator {
 
   // If this isn't the root language layer, we need to make sure this iterator
   // doesn't try to go past its marker boundary.
-  _getEndPosition(endRow) {
+  //
+  // `end` is a {Point} that `HighlightIterator#seek` has already clipped to
+  // the buffer.
+  _getEndPosition(end) {
     let { marker } = this.languageLayer;
-    let { buffer } = this.languageLayer.languageMode;
-    let naiveEndPoint = new Point(
-      endRow,
-      buffer.lineLengthForRow(endRow)
-    );
-
-    if (marker) {
-      return Point.min(marker.getRange().end, naiveEndPoint)
-    } else {
-      return buffer.clipPosition(naiveEndPoint);
-    }
+    return marker ? Point.min(marker.getRange().end, end) : end;
   }
 
   // TODO: This still doesn't make much sense, so I suppose it's good that
@@ -2555,8 +2870,8 @@ class LayerHighlightIterator {
     }
   }
 
-  seek(start, endRow) {
-    let end = this._getEndPosition(endRow);
+  seek(start, end) {
+    end = this._getEndPosition(end);
     // let isDevMode = atom.inDevMode();
 
     // let timeKey;
@@ -2874,6 +3189,8 @@ class LanguageLayer {
   destroy() {
     if (this.destroyed) { return; }
     this.destroyed = true;
+    this.nodesToInvalidateOnChange.clear();
+    this.foldNodesToInvalidateOnChange.clear();
 
     // Clean up all Tree-sitter trees.
     let temporaryTrees = this.temporaryTrees ?? [];
@@ -2891,6 +3208,8 @@ class LanguageLayer {
     }
 
     this.marker?.destroy();
+    this.pendingInjectionMarker?.destroy();
+    this.pendingInjectionMarker = null;
     this.currentRangesLayer?.destroy();
     this.foldResolver?.reset();
     this.scopeResolver?.destroy();
@@ -3295,6 +3614,7 @@ class LanguageLayer {
         await this.currentParsePromise;
       } while (
         !this.destroyed &&
+        !this.languageMode.destroyed &&
         (!this.tree || this.tree.rootNode.hasChanges)
       );
 
@@ -3536,7 +3856,10 @@ class LanguageLayer {
         language,
         this.tree,
         includedRanges,
-        // { tag: `Parsing ${this.inspect()} (async) ${params.id}` }
+        {
+          // tag: `Parsing ${this.inspect()} (async) ${params.id}`,
+          isCancelled: () => this.destroyed
+        }
       );
       if (tree.then) {
         params.async = true;
@@ -3549,6 +3872,11 @@ class LanguageLayer {
         includedRanges,
         // { tag: `Parsing ${this.inspect()} (sync) ${params.id}` }
       );
+    }
+    if (this.destroyed || !tree) {
+      this.patchSinceCurrentParseStarted = null;
+      tree?.delete();
+      return;
     }
 
     let changes = this.patchSinceCurrentParseStarted.getChanges();
@@ -3679,8 +4007,20 @@ class LanguageLayer {
       this.languageMode.emitFoldUpdate(range);
     }
 
-    if (affectedRange) {
-      let injectionPromise = this._populateInjections(affectedRange, nodeRangeSet);
+    // A previous batched injection pass may have been abandoned partway
+    // because the tree changed; finish its work now.
+    let injectionRange = affectedRange;
+    if (this.pendingInjectionMarker) {
+      let pendingRange = this.pendingInjectionMarker.getRange();
+      this.pendingInjectionMarker.destroy();
+      this.pendingInjectionMarker = null;
+      injectionRange = injectionRange ?
+        injectionRange.union(pendingRange) :
+        pendingRange;
+    }
+
+    if (injectionRange) {
+      let injectionPromise = this._populateInjections(injectionRange, nodeRangeSet);
       if (injectionPromise) {
         params.async = true;
         return injectionPromise;
@@ -3912,12 +4252,16 @@ class LanguageLayer {
   _populateInjections(range, nodeRangeSet) {
     if (!this.tree) { return; }
 
-    const promises = [];
-
     // We won't touch _all_ injections, but we will touch any injection that
     // could possibly have been affected by this layer's update.
-    let existingInjectionMarkers = Array.from(this.childLayerMarkers)
-      .filter(m => m.getRange().intersectsWith(range));
+    //
+    // Ask the marker index rather than scanning all of our child markers; on
+    // a buffer with thousands of injections, a full scan on every keystroke
+    // adds up. The marker layer holds markers for every depth, so keep only
+    // our own.
+    let existingInjectionMarkers = this.languageMode.injectionsMarkerLayer
+      .findMarkers({ intersectsRange: range })
+      .filter(m => this.childLayerMarkers.has(m));
 
     if (existingInjectionMarkers.length > 0) {
       // Enlarge our range to contain all of the injection zones in the
@@ -3950,164 +4294,214 @@ class LanguageLayer {
     //
     // This time, though, we check for containment rather than intersection
     // so that we don't have to enlarge the range again.
-    existingInjectionMarkers = Array.from(this.childLayerMarkers)
-      .filter(m => range.containsRange(m.getRange()));
+    existingInjectionMarkers = this.languageMode.injectionsMarkerLayer
+      .findMarkers({ containedInRange: range })
+      .filter(m => this.childLayerMarkers.has(m));
     existingInjectionMarkers.sort((a, b) => a.compare(b));
 
-    const markersToUpdate = new Map();
+    let rangeEnd = Point.min(range.end, this.buffer.getEndPosition());
+    let rangeChars = this.buffer.characterIndexForPosition(rangeEnd) -
+      this.buffer.characterIndexForPosition(range.start);
+    if (rangeChars > INJECTION_BATCH_CHARS) {
+      return this._populateInjectionsInBatches(range, existingInjectionMarkers, nodeRangeSet);
+    }
 
-    // Query for all the nodes within the original range that could possibly
-    // prompt the creation of injection points.
-    const nodes = this.tree.rootNode.descendantsOfType(
-      Object.keys(this.grammar.injectionPointsByType),
-      range.start,
-      range.end
+    return this._applyInjectionCandidates(
+      this._injectionCandidatesForRange(range),
+      existingInjectionMarkers,
+      nodeRangeSet
     );
+  }
 
-    let existingInjectionMarkerIndex = 0;
-    let newLanguageLayers = 0;
-    for (const node of nodes) {
-      // A given node can be the basis for an arbitrary number of injection
-      // points, but first it has to pass our gauntlet of tests:
-      for (const injectionPoint of this.grammar.injectionPointsByType[node.type]) {
-        // Does it give us a language string?
-        const languageName = injectionPoint.language(node);
-        if (!languageName) { continue; }
+  // Creates, reuses, and destroys injection layers to match the given
+  // candidates, which must be in buffer order. Returns a promise that
+  // resolves when all affected injection layers have been updated.
+  _applyInjectionCandidates(candidates, existingInjectionMarkers, nodeRangeSet) {
+    const state = this._startInjectionApply(existingInjectionMarkers, nodeRangeSet);
+    const markersToUpdate = new Map();
+    for (const candidate of candidates) {
+      const resolved = this._resolveInjectionCandidate(state, candidate);
+      if (resolved) {
+        markersToUpdate.set(resolved.marker, resolved.nodeRangeSet);
+      }
+    }
+    for (const [marker, nodeRangeSet] of markersToUpdate) {
+      state.claimed.add(marker);
+      state.promises.push(marker.languageLayer.update(nodeRangeSet));
+    }
+    return this._finishInjectionApply(state);
+  }
 
-        // Does that string match up with a grammar that we recognize?
-        const grammar = this.languageMode.grammarForLanguageString(
-          languageName);
-        if (!grammar) {
-          // Keep track of these failures. When a new grammar is added, some of
-          // them might match.
-          this.unrecognizedLanguageStrings.add(languageName);
-          continue;
+  // Applying injection candidates happens in three steps, so that a batched
+  // pass can apply them a few at a time:
+  //
+  // 1. `_startInjectionApply` makes the state that the other steps share.
+  // 2. `_resolveInjectionCandidate` finds or creates the layer for each
+  //    candidate, in buffer order. Updating that layer is up to the caller.
+  //    `_destroyStaleInjectionMarkers` may be called along the way.
+  // 3. `_finishInjectionApply` destroys the layers that no candidate claimed.
+  _startInjectionApply(existingInjectionMarkers, nodeRangeSet) {
+    return {
+      // Sorted in buffer order.
+      existingInjectionMarkers,
+      nodeRangeSet,
+      // Markers before this index can't match any later candidate.
+      matchIndex: 0,
+      // Markers before this index have been claimed or destroyed.
+      staleIndex: 0,
+      // Markers whose layers a candidate has claimed and updated.
+      claimed: new Set(),
+      promises: []
+    };
+  }
+
+  // Decides whether a candidate yields an injection and, if so, finds an
+  // existing marker to reuse or creates a new marker and layer. Returns
+  // `{ marker, nodeRangeSet }` for the layer's update, or `null`.
+  _resolveInjectionCandidate(state, { node, injectionPoint }) {
+    // A given node can be the basis for an arbitrary number of injection
+    // points, but first it has to pass our gauntlet of tests:
+    // Does it give us a language string?
+    const languageName = injectionPoint.language(node);
+    if (!languageName) { return null; }
+
+    // Does that string match up with a grammar that we recognize?
+    const grammar = this.languageMode.grammarForLanguageString(
+      languageName);
+    if (!grammar) {
+      // Keep track of these failures. When a new grammar is added, some of
+      // them might match.
+      this.unrecognizedLanguageStrings.add(languageName);
+      return null;
+    }
+
+    // We matched a language string here, so remove it from this set just
+    // in case it was in there from a past failure.
+    this.unrecognizedLanguageStrings.delete(languageName);
+
+    // Does it offer us a node, or array of nodes, which a new injection
+    // layer should use for its content?
+    const contentNodes = injectionPoint.content(node, this.buffer);
+    if (!contentNodes) { return null; }
+
+    const injectionNodes = [].concat(contentNodes);
+    if (!injectionNodes.length) { return null; }
+
+    const injectionRange = node.range;
+
+    let marker;
+
+    // It's surprisingly hard to match up the injection point that we now
+    // know we need… with the one that may already exist that was created
+    // or updated based on the state of the tree from the last keystroke.
+    // There is no continuity between the previous tree and the new tree
+    // that we can rely on. Unless the marker and the base node of the
+    // injection point agree on an exact range, we can't be sure enough to
+    // re-use an existing layer.
+    //
+    // This isn't a huge deal because (a) markers are good at adapting to
+    // changes, so those two things will agree more often than you think;
+    // (b) even when they don't agree, it's not very costly to destroy and
+    // recreate another `LanguageLayer`.
+    //
+    // Since both `existingInjectionMarkers` and `nodes` are guaranteed to
+    // be sorted in buffer order, we can take shortcuts in how we pair them
+    // up.
+    //
+    for (
+      let i = state.matchIndex,
+      n = state.existingInjectionMarkers.length;
+      i < n;
+      i++
+    ) {
+      const existingMarker = state.existingInjectionMarkers[i];
+      const comparison = existingMarker.getRange().compare(injectionRange);
+      if (comparison > 0) {
+        // This marker seems to occur after the range we want to inject
+        // into, meaning there's a good chance it's not ours. And it means
+        // that none of the remaining markers will likely be our candidate,
+        // either; so we should give up and create a new one.
+        break;
+      } else if (comparison === 0) {
+        // Luckily, the range matches up exactly, so this is almost
+        // certainly a previous version of the same intended injection. It
+        // also means that any markers before this point in the list have
+        // either already matched with candidate injection points or cannot
+        // possibly match up; thus we can ignore them for the rest of the
+        // matching process.
+        state.matchIndex = i;
+        if (existingMarker.languageLayer.grammar === grammar) {
+          marker = existingMarker;
+          break;
         }
-
-        // We matched a language string here, so remove it from this set just
-        // in case it was in there from a past failure.
-        this.unrecognizedLanguageStrings.delete(languageName);
-
-        // Does it offer us a node, or array of nodes, which a new injection
-        // layer should use for its content?
-        const contentNodes = injectionPoint.content(node, this.buffer);
-        if (!contentNodes) { continue; }
-
-        const injectionNodes = [].concat(contentNodes);
-        if (!injectionNodes.length) continue;
-
-        const injectionRange = node.range;
-
-        let marker;
-
-        // It's surprisingly hard to match up the injection point that we now
-        // know we need… with the one that may already exist that was created
-        // or updated based on the state of the tree from the last keystroke.
-        // There is no continuity between the previous tree and the new tree
-        // that we can rely on. Unless the marker and the base node of the
-        // injection point agree on an exact range, we can't be sure enough to
-        // re-use an existing layer.
-        //
-        // This isn't a huge deal because (a) markers are good at adapting to
-        // changes, so those two things will agree more often than you think;
-        // (b) even when they don't agree, it's not very costly to destroy and
-        // recreate another `LanguageLayer`.
-        //
-        // Since both `existingInjectionMarkers` and `nodes` are guaranteed to
-        // be sorted in buffer order, we can take shortcuts in how we pair them
-        // up.
-        //
-        for (
-          let i = existingInjectionMarkerIndex,
-            n = existingInjectionMarkers.length;
-          i < n;
-          i++
-        ) {
-          const existingMarker = existingInjectionMarkers[i];
-          const comparison = existingMarker.getRange().compare(injectionRange);
-          if (comparison > 0) {
-            // This marker seems to occur after the range we want to inject
-            // into, meaning there's a good chance it's not ours. And it means
-            // that none of the remaining markers will likely be our candidate,
-            // either; so we should give up and create a new one.
-            break;
-          } else if (comparison === 0) {
-            // Luckily, the range matches up exactly, so this is almost
-            // certainly a previous version of the same intended injection. It
-            // also means that any markers before this point in the list have
-            // either already matched with candidate injection points or cannot
-            // possibly match up; thus we can ignore them for the rest of the
-            // matching process.
-            existingInjectionMarkerIndex = i;
-            if (existingMarker.languageLayer.grammar === grammar) {
-              marker = existingMarker;
-              break;
-            }
-          } else {
-            // This marker occurs before our range. Since all injection
-            // candidates from this point forward are guaranteed to be of an
-            // equal or later range, there's no chance of this marker matching
-            // any candidates from this point forward. We can ignore it, and
-            // anything before it, in subsequent trips through the loop.
-            existingInjectionMarkerIndex = i;
-          }
-        }
-
-        if (!marker) {
-          // If we didn't match up with an existing marker/layer, we'll have to
-          // create them.
-          marker = this.languageMode.injectionsMarkerLayer.markRange(
-            injectionRange);
-
-          marker.languageLayer = new LanguageLayer(
-            marker,
-            this.languageMode,
-            grammar,
-            this.depth + 1,
-            injectionPoint
-          );
-
-          marker.parentLanguageLayer = this;
-
-          // Keep track of the language strings we attempt to match to
-          // grammars. This gives us a quick way to determine whether a newly
-          // added grammar will affect our injections.
-          marker.languageString = languageName;
-
-          this.childLayerMarkers.add(marker);
-          // eslint-disable-next-line no-unused-vars
-          newLanguageLayers++;
-        }
-
-        markersToUpdate.set(
-          marker,
-          new NodeRangeSet(
-            nodeRangeSet,
-            injectionNodes,
-            injectionPoint
-          )
-        );
+      } else {
+        // This marker occurs before our range. Since all injection
+        // candidates from this point forward are guaranteed to be of an
+        // equal or later range, there's no chance of this marker matching
+        // any candidates from this point forward. We can ignore it, and
+        // anything before it, in subsequent trips through the loop.
+        state.matchIndex = i;
       }
     }
 
-    let staleLanguageLayers = 0;
-    for (const marker of existingInjectionMarkers) {
-      // Any markers that didn't get matched up with injection points are now
-      // stale and should be destroyed.
-      if (!markersToUpdate.has(marker)) {
-        this.languageMode.emitRangeUpdate(marker.getRange());
-        this.childLayerMarkers.delete(marker);
-        marker.languageLayer.destroy();
-        // eslint-disable-next-line no-unused-vars
-        staleLanguageLayers++;
-      }
+    if (!marker) {
+      // If we didn't match up with an existing marker/layer, we'll have to
+      // create them.
+      marker = this.languageMode.injectionsMarkerLayer.markRange(
+        injectionRange);
+
+      marker.languageLayer = new LanguageLayer(
+        marker,
+        this.languageMode,
+        grammar,
+        this.depth + 1,
+        injectionPoint
+      );
+
+      marker.parentLanguageLayer = this;
+
+      // Keep track of the language strings we attempt to match to
+      // grammars. This gives us a quick way to determine whether a newly
+      // added grammar will affect our injections.
+      marker.languageString = languageName;
+
+      this.childLayerMarkers.add(marker);
     }
 
-    if (markersToUpdate.size > 0) {
-      for (const [marker, nodeRangeSet] of markersToUpdate) {
-        promises.push(marker.languageLayer.update(nodeRangeSet));
-      }
+    return {
+      marker,
+      nodeRangeSet: new NodeRangeSet(
+        state.nodeRangeSet,
+        injectionNodes,
+        injectionPoint
+      )
+    };
+  }
+
+  // Destroys the layers of unclaimed existing markers that start before
+  // `before` (or all of them, if `before` is omitted).
+  //
+  // A marker is reused only by a candidate whose node has exactly the
+  // marker's range, so it starts where the marker starts. So once every
+  // candidate that starts before `before` has been resolved, an unclaimed
+  // marker that starts before `before` can't be claimed anymore.
+  _destroyStaleInjectionMarkers(state, before = null) {
+    const markers = state.existingInjectionMarkers;
+    while (state.staleIndex < markers.length) {
+      const marker = markers[state.staleIndex];
+      if (before && marker.getRange().start.compare(before) >= 0) break;
+      state.staleIndex++;
+      if (state.claimed.has(marker)) continue;
+      this.languageMode.emitRangeUpdate(marker.getRange());
+      this.childLayerMarkers.delete(marker);
+      marker.languageLayer.destroy();
     }
+  }
+
+  // Destroys the layers that no candidate claimed. Returns a promise that
+  // resolves when all claimed layers have been updated.
+  _finishInjectionApply(state) {
+    this._destroyStaleInjectionMarkers(state);
 
     // Now that we've identified all the injection points for this layer, we
     // can consider them stable until one of these three things happens:
@@ -4150,7 +4544,184 @@ class LanguageLayer {
     // automatically and this logic will get marginally simpler.
     this.injectionPointsChanged = false;
 
-    return Promise.all(promises);
+    return Promise.all(state.promises);
+  }
+
+  // `seen` may be shared across calls (when gathering in windows) so that a
+  // node spanning a window boundary isn't offered twice.
+  _injectionCandidatesForRange(range, seen = new Map()) {
+    let { grammar } = this;
+    let results = [];
+    let query = grammar.getInjectionsQuery?.();
+
+    // Records (node, injection point) pairs; returns `false` for repeats.
+    const isNew = (node, injectionPoint) => {
+      let points = seen.get(node.id);
+      if (!points) { seen.set(node.id, points = new Set()); }
+      if (points.has(injectionPoint)) { return false; }
+      points.add(injectionPoint);
+      return true;
+    };
+
+    if (!query) {
+      let nodes = this.tree.rootNode.descendantsOfType(
+        Object.keys(grammar.injectionPointsByType),
+        range.start,
+        range.end
+      );
+      for (let node of nodes) {
+        for (let injectionPoint of grammar.injectionPointsByType[node.type]) {
+          if (isNew(node, injectionPoint)) { results.push({ node, injectionPoint }); }
+        }
+      }
+      return results;
+    }
+
+    let captures = query.captures(this.tree.rootNode, {
+      startPosition: range.start,
+      endPosition: range.end
+    });
+
+    if (query.didExceedMatchLimit()) {
+      console.warn(`Injections query for ${grammar.scopeName} exceeded its match limit; some injections may be missing.`);
+    }
+
+    for (let { name, node } of captures) {
+      // Skip helper captures used only by predicates (e.g., `@_prop`).
+      let injectionPoint = grammar.getInjectionPointForCaptureName(name);
+      if (!injectionPoint) continue;
+      // Also covers quantified patterns capturing the same node twice.
+      if (isNew(node, injectionPoint)) {
+        results.push({ node, injectionPoint });
+      }
+    }
+    return results;
+  }
+
+  // Finds and applies injections for a long range in batches, yielding to the
+  // event loop whenever a batch has run for `injectionTaskBudgetMs`. The tree
+  // is queried in windows of `INJECTION_BATCH_CHARS` characters, and each
+  // window's injections are applied before the next window is queried, so
+  // injections near the start of the range are highlighted long before the
+  // pass is done.
+  //
+  // Windows may end anywhere, even mid-line or mid-node. A node that crosses a
+  // boundary is found in both windows (a query matches any pattern whose root
+  // node intersects its range), and `seen` drops the repeat.
+  //
+  // If the tree is edited, replaced, or destroyed during a yield, the pass
+  // stops, and the part of the range it hadn't finished is queued in
+  // `pendingInjectionMarker` for the next update.
+  //
+  // Returns a promise that resolves once the pass is done or abandoned and
+  // every layer it updated has finished updating.
+  async _populateInjectionsInBatches(range, existingInjectionMarkers, nodeRangeSet) {
+    let { buffer, tree, languageMode } = this;
+    let end = Point.min(range.end, buffer.getEndPosition());
+    let endIndex = buffer.characterIndexForPosition(end);
+    let seen = new Map();
+    let windowStart = Point.fromObject(range.start);
+    let windowStartIndex = buffer.characterIndexForPosition(windowStart);
+    let state = this._startInjectionApply(existingInjectionMarkers, nodeRangeSet);
+
+    // If an edit interrupts us, it happens during a yield, after which `range`
+    // is stale. Mark the range now so that it moves with any such edit.
+    let rangeMarker = languageMode.pendingInjectionsMarkerLayer.markRange(
+      new Range(range.start, end),
+      { invalidate: 'never' }
+    );
+
+    // Buffer edits call `tree.edit` on this same tree, so identity alone
+    // isn't enough; `hasChanges` catches in-place edits.
+    const isStale = () => (
+      this.destroyed ||
+      languageMode.destroyed ||
+      this.tree !== tree ||
+      tree.rootNode.hasChanges
+    );
+
+    let batchStart = performance.now();
+
+    // Yields if this batch has used up its time. Resolves with `false` if the
+    // pass must stop because the tree changed in the meantime.
+    const yieldIfOutOfTime = async () => {
+      if (performance.now() - batchStart < languageMode.injectionTaskBudgetMs) {
+        return true;
+      }
+      // Everything before the current window is done, so an abandoned pass
+      // needs to redo only the rest. Narrow the marked range while
+      // `windowStart` is still accurate.
+      rangeMarker.setRange(new Range(windowStart, rangeMarker.getRange().end));
+      await new Promise(resolve => setImmediate(resolve));
+      batchStart = performance.now();
+      return !isStale();
+    };
+
+    const abandon = () => {
+      if (!this.destroyed && !languageMode.destroyed) {
+        this._deferInjectionMarker(rangeMarker);
+        rangeMarker = null;
+      }
+      return Promise.all(state.promises);
+    };
+
+    try {
+      while (windowStartIndex < endIndex) {
+        if (!(await yieldIfOutOfTime())) { return abandon(); }
+
+        // An index between a `\r` and `\n` has no `Point`; this clips it back
+        // to the `\r`. That's harmless: the next window starts at the same
+        // point, so the windows still tile the range.
+        let windowEnd = buffer.positionForCharacterIndex(
+          Math.min(windowStartIndex + INJECTION_BATCH_CHARS, endIndex)
+        );
+        let candidates = this._injectionCandidatesForRange(
+          new Range(windowStart, windowEnd), seen
+        );
+
+        for (let candidate of candidates) {
+          if (!(await yieldIfOutOfTime())) { return abandon(); }
+          let resolved = this._resolveInjectionCandidate(state, candidate);
+          if (!resolved) continue;
+          let { marker } = resolved;
+          let layer = marker.languageLayer;
+          // A new layer's first update waits for its language to load. Wait
+          // here instead, so that the update runs now and counts against
+          // this batch's time, rather than in a burst of microtasks after
+          // the batch yields. Once a grammar has loaded, this takes only a
+          // few microtasks.
+          if (!layer.ready) {
+            await layer.languageLoaded;
+            if (isStale()) { return abandon(); }
+          }
+          // If a later candidate claims the same layer, it updates the layer
+          // again. (The synchronous path likewise goes with the last
+          // candidate.)
+          state.claimed.add(marker);
+          state.promises.push(layer.update(resolved.nodeRangeSet));
+        }
+
+        // Every candidate that starts in this window has been resolved.
+        this._destroyStaleInjectionMarkers(state, windowEnd);
+        windowStart = windowEnd;
+        windowStartIndex = buffer.characterIndexForPosition(windowEnd);
+      }
+      return this._finishInjectionApply(state);
+    } finally {
+      rangeMarker?.destroy();
+    }
+  }
+
+  // Queue a marked range for the next update's injection pass, merging it
+  // with any range already queued.
+  _deferInjectionMarker(marker) {
+    let pending = this.pendingInjectionMarker;
+    if (pending) {
+      let union = pending.getRange().union(marker.getRange());
+      pending.destroy();
+      marker.setRange(union);
+    }
+    this.pendingInjectionMarker = marker;
   }
 
   _treeEditForBufferChange(start, oldEnd, newEnd, oldText, newText) {
@@ -5330,6 +5901,13 @@ class IndentResolver {
 
   suggestedIndentForEditedBufferRow(row, tabLength, options = {}) {
     let { languageMode } = this;
+
+    // Until the first parse is done there's no tree to query, and building
+    // one here would mean parsing the whole buffer synchronously. Skip the
+    // dedent check; the row keeps the indentation the user typed.
+    let root = languageMode.rootLanguageLayer;
+    if (!root || !root.tree || !root.ready) { return undefined; }
+
     const line = this.buffer.lineForRow(row);
     const currentRowIndent = this.indentLevelForLine(line, tabLength);
     let comparisonRow = options.comparisonRow ?? this.getComparisonRow(row, options);
@@ -5384,13 +5962,14 @@ class IndentResolver {
     // re-parse the tree in order to make an accurate indents query.
     let indentTree = options.tree;
     if (!indentTree) {
-      // Unlike `suggestedIndentForBufferRow`, this method is not something
-      // that can run in the middle of a transaction. That means we don't need
-      // to consult the reparse budget.
-      if (!controllingLayer.treeIsDirty || options.forceTreeParse || !this.useAsyncIndent || !this.useAsyncParsing) {
+      // As in `suggestedIndentForBufferRow`, prefer a synchronous re-parse
+      // unless this transaction has used up its re-parse budget. This method
+      // runs once per selection, so a multi-cursor edit can call it many
+      // times in one transaction.
+      if (!controllingLayer.treeIsDirty || options.forceTreeParse || !languageMode.shouldUseAsyncIndent()) {
         indentTree = controllingLayer.getOrParseTree();
       } else {
-        return this.atTransactionEnd().then(({ changeCount }) => {
+        return languageMode.atTransactionEnd().then(({ changeCount }) => {
           if (changeCount > 1) {
             // Unlike `suggestedIndentForBufferRow`, we should not return
             // `undefined` here and implicitly tell `TextEditor` to handle the
