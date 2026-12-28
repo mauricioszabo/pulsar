@@ -2840,6 +2840,11 @@ module.exports = class TextEditor {
   // * __block__: Positions the view associated with the given item before or
   //     after the row of the given {DisplayMarker}, depending on the `position` property.
   //     Block decorations at the same screen row are ordered by their `order` property.
+  // * __inlay__: Positions the view inline, on the same row as the marker, pushing the
+  //     surrounding text horizontally. The `position` property defines if the view is
+  //     placed just before the marker's start or just after its end. The height of the
+  //     view is always the same as the row size, and inlay decorations at the same
+  //     column are ordered by their `order` property.
   // * __cursor__: Render a cursor at the head of the {DisplayMarker}. If multiple cursor decorations
   //     are created for the same marker, their class strings and style objects are combined
   //     into a single cursor. This decoration type may be used to style existing cursors
@@ -2854,13 +2859,13 @@ module.exports = class TextEditor {
   //   * `type` Determines the behavior and appearance of this {Decoration}. Supported decoration types
   //     and their uses are listed above.
   //   * `class` This CSS class will be applied to the decorated line number,
-  //     line, text spans, highlight regions, cursors, or overlay.
+  //     line, text spans, highlight regions, cursors, inlay, or overlay.
   //   * `style` An {Object} containing CSS style properties to apply to the
   //     relevant DOM node. Currently this only works with a `type` of `cursor`
   //     or `text`.
   //   * `item` (optional) An {HTMLElement} or a model {Object} with a
   //     corresponding view registered. Only applicable to the `gutter`,
-  //     `overlay` and `block` decoration types.
+  //     `overlay`, `inlay` and `block` decoration types.
   //   * `onlyHead` (optional) If `true`, the decoration will only be applied to
   //     the head of the `DisplayMarker`. Only applicable to the `line` and
   //     `line-number` decoration types.
@@ -2874,13 +2879,15 @@ module.exports = class TextEditor {
   //     to the last row of a non-empty range, even if it ends at column 0.
   //     Defaults to `true`. Only applicable to the `gutter`, `line`, and
   //     `line-number` decoration types.
-  //   * `position` (optional) Only applicable to decorations of type `overlay` and `block`.
-  //     Controls where the view is positioned relative to the `TextEditorMarker`.
-  //     Values can be `'head'` (the default) or `'tail'` for overlay decorations, and
-  //     `'before'` (the default) or `'after'` for block decorations.
-  //   * `order` (optional) Only applicable to decorations of type `block`. Controls
-  //      where the view is positioned relative to other block decorations at the
-  //      same screen row. If unspecified, block decorations render oldest to newest.
+  //   * `position` (optional) Only applicable to decorations of type `overlay`,
+  //     `inlay` and `block`. Controls where the view is positioned relative to the
+  //     `TextEditorMarker`. Values can be `'head'` (the default) or `'tail'` for
+  //     overlay decorations, and `'before'` (the default) or `'after'` for block
+  //     and inlay decorations.
+  //   * `order` (optional) Only applicable to decorations of type `block` and `inlay`.
+  //     Controls where the view is positioned relative to other block decorations
+  //     at the same screen row. If unspecified, block decorations render oldest
+  //     to newest.
   //   * `avoidOverflow` (optional) Only applicable to decorations of type
   //      `overlay`. Determines whether the decoration adjusts its horizontal or
   //      vertical position to remain fully visible when it would otherwise
