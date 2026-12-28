@@ -506,12 +506,12 @@ class TreeView {
       }
 
       for (let projectPath of projectPaths) {
-        let stats = fs.lstatSyncNoException(projectPath);
-        if (!stats) continue;
+        const fs_stats = fs.lstatSyncNoException(projectPath);
+        if (!fs_stats) continue;
 
-        let result = { ...stats };
-        for (let key of ['atime', 'birthtime', 'ctime', 'mtime']) {
-          result[key] = stats[`${key}Ms`];
+        let stats = {}
+        for (const key of ['atime', 'birthtime', 'ctime', 'mtime']) {
+          stats[key] = fs_stats[key].getTime();
         }
 
         let directory = new Directory({
@@ -524,7 +524,7 @@ class TreeView {
             { isExpanded: true },
           ignoredNames: new IgnoredNames(),
           useSyncFS: this.useSyncFS,
-          stats: result
+          stats
         });
 
         let root = new DirectoryView(directory).element;

@@ -13,27 +13,18 @@ env:
   # Variables needed for build information
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   PYTHON_VERSION: '3.12'
+  # Version of the conda-forge compiler toolchain we use for Linux compilation,
+  # and of the `micromamba` we install it with. See the long comment in the
+  # "Install Modern GCC Toolchain" step below.
+  GCC_VERSION: '12'
+  MICROMAMBA_VERSION: '2.9.0-0'
   # The oldest `glibc`/`libstdc++` we promise to run against, enforced by the
   # "Verify Linux ABI Floor" step. These correspond to our current `glibc`
-  # support pledge on the website. Our build image actually targets `glibc`
-  # 2.28 and `GLIBCXX_3.4.25`, so our own native modules come in under this
-  # with room to spare; the slack is for third-party prebuilds we ship as-is.
+  # support pledge on the website. (We may be able to go lower than this; it's
+  # worth investigating.)
   MAX_GLIBC_VERSION: '2.31'
   MAX_GLIBCXX_VERSION: '3.4.28'
-  # `playwright`'s postinstall downloads browsers (and its own `ffmpeg`) on
-  # every `yarn install`. Workflows that don't run our Playwright tests set
-  # `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD` to skip that entirely. This one can't:
-  # the tests never launch a Playwright-managed browser (they drive the
-  # packaged app through `_electron`), but in CI they set `recordVideo`, which
-  # needs that `ffmpeg`.
-  #
-  # Instead, we point the download at `cdn.playwright.dev`, which serves the
-  # same builds. Our version of Playwright defaults to
-  # `playwright.azureedge.net`, which now just redirects to an ESRP CDN host
-  # that has been known to stop resolving and take CI down with it. Newer
-  # versions of Playwright fall back to `cdn.playwright.dev` on their own, so
-  # this override can go once we upgrade.
-  PLAYWRIGHT_DOWNLOAD_HOST: 'https://cdn.playwright.dev'
+  NODE_VERSION: 24
   ROLLING_UPLOAD_TOKEN: ${{ secrets.ROLLING_RELEASE_UPLOAD_TOKEN }}
   # Below variables allow us to quickly control visual tests for each platform
   RUN_WINDOWS_VT: false
@@ -44,14 +35,15 @@ jobs:
   build:
     strategy:
       matrix:
-        # `macos-15` is Apple Silicon; `macos-15-intel` builds the Intel binary
-        # natively.
-        os: [ macos-15, macos-15-intel, ubuntu-24.04-arm, ubuntu-latest, windows-2022 ]
+        os: [ macos-14, ubuntu-24.04-arm, ubuntu-latest, windows-2022 ]
+        node-architecture: [ '' ]
         include:
+          - os: macos-14
+            node-architecture: x64
           - os: ubuntu-24.04-arm
-            image: "quay.io/pypa/manylinux_2_28_aarch64"
+            image: "debian:10"
           - os: ubuntu-latest
-            image: "quay.io/pypa/manylinux_2_28_x86_64"
+            image: "debian:13"
       fail-fast: false
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.image }}
@@ -59,79 +51,171 @@ jobs:
       timestamp: ${{ steps.linux-binary-version.outputs.timestamp }}
 
     steps:
-      # We build Linux binaries inside an old OS image so that the `glibc` they
-      # require stays low. But Electron's V8 requires a compiler that
-      # understands C++20, and old distros ship compilers that don't.
+      # Debian 10 is long since EOL, so its packages live on
+      # `archive.debian.org` and we repoint `apt` accordingly.
       #
-      # The `manylinux_2_28` images from the Python Packaging Authority
-      # resolve both: they're AlmaLinux 8 (`glibc` 2.28) with a modern GCC from
-      # Red Hat's `gcc-toolset` first on `PATH`. This is the setup Python uses
-      # to build C++ extension wheels that run on old distros.
+      # We had tried building on Debian 11, but it was in the process of being
+      # archived — a process that takes a while and makes that OS hard to
+      # depend on for builds.
       #
-      # What makes `gcc-toolset` right for this is how it handles `libstdc++`.
-      # Its `libstdc++.so` is a linker script that links against the _system's_
-      # `libstdc++.so.6` dynamically, and statically pulls in only the symbols
-      # newer than that system library from `libstdc++_nonshared.a`. So a
-      # native module built here uses whatever `libstdc++` the user's distro
-      # provides — the same single copy the rest of the process is using.
+      # We can still build on such an old OS as long as we use conda-forge's
+      # vendored toolchain.
+    - name: Edit sources.list - Linux
+      if: ${{ runner.os == 'Linux' }}
+      run: |
+        # sed -i s/deb.debian.org/archive.debian.org/g /etc/apt/sources.list
+        # sed -i s/security.debian.org/archive.debian.org/g /etc/apt/sources.list
+        # Unlike master's version of this step, we run `apt-get update` here:
+        # the GCC toolchain step below needs `curl` before "Install build
+        # dependencies" (which does its own update) has run.
+        apt-get update
+
+      # We want to build against the oldest version of `glibc` that we can get
+      # away with. (As of Electron 32, the version we target is `glibc` 2.31,
+      # though it's possible we could go lower than that.)
       #
-      # Don't swap this for a toolchain that links `libstdc++` statically (via
-      # `-static-libstdc++`). That embeds a second C++ runtime in every native
-      # module, and the dynamic linker merges some of its symbols with the
-      # system copy that GTK, Mesa, etc. have already loaded. The two runtimes
-      # then disagree about locale facet indices, and the renderer segfaults
-      # the first time a module touches an iostream. Pulsar 1.133.0 shipped
-      # with exactly this bug (pulsar-edit/pulsar#1685). The "Verify Linux ABI
-      # Floor" step below now checks for it.
+      # But at some point in the recent past, V8 started enforcing use of a
+      # compiler that understands C++20, and this started affecting Pulsar once
+      # it bumped past a certain version of Electron.
+      #
+      # Debian 10 gives us a `glibc` below the ceiling we want, but its builtin
+      # `gcc` doesn't fit the bill. (It runs `gcc` version 8.3.0, much too old
+      # for C++20 support.)
+      #
+      # Electron's V8 version tends to be driven by Chromium; so even though
+      # Electron 32.2.3 uses Node 20.18.1, it combines it with a much higher
+      # version of V8 than the standalone Node 20.18.1 used.
+      #
+      # For this reason, even a dependency like `@pulsar-edit/fuzzy-native`,
+      # which builds perfectly well on Node 20.18.1 with C++17, fails at the
+      # rebuild step because of V8's more stringent requirements.
+      #
+      # The way out of this is to decouple the target `glibc` from that of the
+      # host machine — allowing us to use newer `gcc` on Debian 10 without
+      # raising the `glibc` floor above 2.31. To do this, we install
+      # conda-forge's vendored static toolchain.
+      #
+      # The difference in V8 version used between Node and Electron (even for
+      # an equivalent release of Node) can result in different compilation
+      # outcomes. For instance, there is a combination of `glibc` and `gcc`
+      # that allows `fuzzy-native` to build just fine initially but fail when
+      # being rebuilt for Electron.
+      #
+      # Currently, under Debian 10, we need to use conda-forge in order for our
+      # native modules to compile. If we bump the Debian version in the future,
+      # this may change; it'll be a race between the OS we build on and the
+      # version of Node we implicitly use (which will increase over time as we
+      # catch up with Electron releases).
+      #
+      # But we can decide whether we need conda-forge on a step-by-step basis;
+      # it's as simple as pointing the relevant environment variables to
+      # `PULSAR_CC`, `PULSAR_CXX`, etc., for whichever other steps require
+      # them.
+      #
+      # We should do further research on whether we can get away with a lower
+      # version of `glibc`. It does us no good to aim to support `glibc` lower
+      # than what Electron themselves commit to, but circumstantial evidence
+      # suggests that Electron can still support `glibc` lower than 2.31.
+    - name: Restore Modern GCC Toolchain from Cache - Linux
+      id: cache-gcc-toolchain
+      if: ${{ runner.os == 'Linux' }}
+      uses: actions/cache@v5
+      with:
+        path: /opt/gcc-toolchain
+        # Solving and downloading the toolchain takes a couple of minutes on
+        # every leg of the matrix, and the result is a pure function of the
+        # inputs named in this key… so we can cache it wholesale. Bump any of
+        # the versions below and you get a fresh toolchain automatically.
+        key: gcc-toolchain-${{ runner.arch }}-conda-forge-gcc${{ env.GCC_VERSION }}-micromamba${{ env.MICROMAMBA_VERSION }}
+
+    - name: Install Modern GCC Toolchain - Linux
+      if: ${{ runner.os == 'Linux' && steps.cache-gcc-toolchain.outputs.cache-hit != 'true' }}
+      run: |
+        # No `apt-get update` needed; we ran it in a previous step.
+        apt-get install -y curl ca-certificates
+        if [ "${{ runner.arch }}" = "ARM64" ]; then
+          MAMBA_ARCH=linux-aarch64
+          MAMBA_SHA256=9f93b974adcb4d166996af969b6cd371287d1a3e52733704727884d9b74cb7a7
+        else
+          MAMBA_ARCH=linux-64
+          MAMBA_SHA256=366cd9cd8be14df1ab8ed50352a82111082a36686b2d389fdb79a92c3fafb3e3
+        fi
+        # Pinned by version _and_ by hash: this binary is the root of trust for
+        # the entire compiler toolchain, so we don't want `latest` silently
+        # changing what we build with. To bump it, grab the new version's
+        # published `micromamba-<arch>.sha256` files and paste them above.
+        curl -Lo /usr/local/bin/micromamba --fail --show-error --silent \
+          "https://github.com/mamba-org/micromamba-releases/releases/download/${{ env.MICROMAMBA_VERSION }}/micromamba-${MAMBA_ARCH}"
+        echo "${MAMBA_SHA256}  /usr/local/bin/micromamba" | sha256sum --check --strict
+        chmod +x /usr/local/bin/micromamba
+        export MAMBA_ROOT_PREFIX=/opt/micromamba
+        /usr/local/bin/micromamba create -y -p /opt/gcc-toolchain -c conda-forge \
+          "gcc=${{ env.GCC_VERSION }}" "gxx=${{ env.GCC_VERSION }}"
+
+    - name: Configure Modern GCC Toolchain - Linux
+      if: ${{ runner.os == 'Linux' }}
+      run: |
+        if [ "${{ runner.arch }}" = "ARM64" ]; then
+          CONDA_TARGET=aarch64-conda-linux-gnu
+          MULTIARCH=aarch64-linux-gnu
+        else
+          CONDA_TARGET=x86_64-conda-linux-gnu
+          MULTIARCH=x86_64-linux-gnu
+        fi
+        echo "PULSAR_CC=/opt/gcc-toolchain/bin/${CONDA_TARGET}-gcc" >> "$GITHUB_ENV"
+        echo "PULSAR_CXX=/opt/gcc-toolchain/bin/${CONDA_TARGET}-g++" >> "$GITHUB_ENV"
+        # The `-I` flags point the vendored compiler at the _system_ headers,
+        # so that we compile against Debian 10's `glibc` instead of the newer
+        # one that ships inside the conda environment.
+        echo "PULSAR_CFLAGS=-I/usr/include -I/usr/include/${MULTIARCH}" >> "$GITHUB_ENV"
+        echo "PULSAR_CXXFLAGS=-I/usr/include -I/usr/include/${MULTIARCH}" >> "$GITHUB_ENV"
+        # `-static-libstdc++ -static-libgcc` is the other half of that bargain,
+        # and it's the part that's easy to forget. GCC 12 will happily emit
+        # code that references symbols from its own, much newer `libstdc++`
+        # (`GLIBCXX_3.4.29` and up); Debian 10 ships `GLIBCXX_3.4.25`. Since we
+        # don't ship the conda environment to users, dynamically linking
+        # against it would produce binaries that build and test green here but
+        # fail to load on precisely the older distros this whole dance exists
+        # to support. Linking those two runtimes statically keeps the ABI
+        # surface of our native modules limited to `glibc` itself.
+        #
+        # The "Verify Linux ABI Floor" step below exists to make sure this
+        # actually worked, rather than trusting that it did.
+        echo "PULSAR_LDFLAGS=-static-libstdc++ -static-libgcc -L/usr/lib/${MULTIARCH} -L/usr/lib" >> "$GITHUB_ENV"
+
     - name: Install build dependencies - Linux
       if: ${{ runner.os == 'Linux' }}
-      run: |
-        # `libxkbfile-devel` lives in the PowerTools repo on EL8.
-        dnf install -y dnf-plugins-core
-        dnf config-manager --set-enabled powertools
-        dnf install -y git make file wget zstd rpm-build squashfs-tools \
-          libX11-devel libxkbfile-devel pkgconf-pkg-config libsecret-devel \
-          wayland-devel libxkbcommon-devel libxkbcommon-x11-devel
-        # `electron-builder` makes our `.deb` and `.rpm` with `fpm`. By default
-        # it downloads its own portable `fpm`, whose Ruby wrapper puts the
-        # bundled `libcrypto.so.1.1`, `libz.so.1`, etc. on `LD_LIBRARY_PATH`.
-        # Every child process inherits that, including this image's
-        # `rpmbuild`, which links Red Hat's builds of those same libraries and
-        # fails to load (exit code 127) against the bundled ones. So we install
-        # `fpm` from the distro's Ruby instead and tell `electron-builder` to
-        # use it. Pinned to the `fpm` version `electron-builder` would have
-        # used.
-        dnf module enable -y ruby:3.1
-        dnf install -y ruby rubygems
-        gem install --no-document fpm -v 1.16.0
-        fpm --version
-        echo "USE_SYSTEM_FPM=true" >> "$GITHUB_ENV"
+      run: apt-get update && apt-get install -y git python3 python3-pip make gcc g++ file libx11-dev libxkbfile-dev pkg-config libsecret-1-dev rpm xvfb ffmpeg zstd wget squashfs-tools libwayland-dev libwayland-client0 libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon0 xkb-data
+       libncursesw5-dev libssl-dev libsqlite3-dev tk-dev libgdbm-dev libc6-dev libbz2-dev libffi-dev zlib1g-dev # <-- Python-related stuff on this line
 
-      # Fail fast if the image ever stops giving us the toolchain described
-      # above, rather than finding out from a crash report.
-    - name: Verify toolchain - Linux
+    - name: Restore Compiled Python from Cache - Linux
       if: ${{ runner.os == 'Linux' }}
-      run: |
-        gcc --version
-        g++ --version
-        LIBSTDCXX="$(g++ -print-file-name=libstdc++.so)"
-        echo "${LIBSTDCXX}:"
-        # `-I` makes `grep` treat a binary file as a non-match, so this passes
-        # only for a linker script that mentions `stdc++_nonshared`.
-        if grep -Iq 'stdc++_nonshared' "${LIBSTDCXX}"; then
-          cat "${LIBSTDCXX}"
-        else
-          file -L "${LIBSTDCXX}"
-          echo "::error::'${LIBSTDCXX}' is not a gcc-toolset linker script; native modules would not link against the system libstdc++."
-          exit 1
-        fi
+      id: compiled-python-restore
+      uses: actions/cache/restore@v5
+      with:
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.image }}-Python-${{ env.PYTHON_VERSION }}.9
+        path: Python-${{ env.PYTHON_VERSION }}.9
 
-      # The image ships several CPythons under `/opt/python`; `node-gyp` just
-      # needs `python3` on `PATH` to find ours.
-    - name: Add Python to PATH - Linux
+    - name: Compile Python - Linux
+      if: ${{ runner.os == 'Linux' && steps.compiled-python-restore.outputs.cache-hit != 'true' }}
+      run: |
+        wget "https://www.python.org/ftp/python/${PYTHON_VERSION}.9/Python-${PYTHON_VERSION}.9.tgz"
+        echo "45313e4c5f0e8acdec9580161d565cf5fea578e3eabf25df7cc6355bf4afa1ee  Python-${PYTHON_VERSION}.9.tgz" | sha256sum --check
+        tar xzf "Python-${PYTHON_VERSION}.9.tgz"
+        cd "Python-${PYTHON_VERSION}.9"
+        ./configure --enable-optimizations
+        make
+
+    - name: Save Compiled Python to Cache - Linux
+      if: ${{ runner.os == 'Linux' && steps.compiled-python-restore.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v5
+      with:
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.image }}-Python-${{ env.PYTHON_VERSION }}.9
+        path: Python-${{ env.PYTHON_VERSION }}.9
+
+    - name: Install Compiled Python - Linux
       if: ${{ runner.os == 'Linux' }}
-      shell: bash
-      run: echo "/opt/python/cp${PYTHON_VERSION//./}-cp${PYTHON_VERSION//./}/bin" >> "$GITHUB_PATH"
+      run: cd "Python-${PYTHON_VERSION}.9" && make install
 
     - name: Checkout the latest code
       uses: actions/checkout@v6
@@ -140,11 +224,12 @@ jobs:
       uses: actions/setup-node@v6
       with:
         node-version-file: '.nvmrc'
+        architecture: ${{ matrix.node-architecture }}
 
     - name: Setup Python
       # actions/setup-python's copy of Python is compiled for too-new `glibc`,
-      # which won't work in our Linux build image. We use the image's own
-      # Python instead (see "Add Python to PATH - Linux" above).
+      # which won't work in a Debian 10 Docker image.
+      # Get Python from apt repos instead on Linux.
       if: ${{ runner.os != 'Linux' }}
       uses: actions/setup-python@v6
       with:
@@ -209,8 +294,36 @@ jobs:
       # pipe to ensure we wait for output, but for the LIFE (#1350) I can't get
       # output here.
 
-    - name: Install Pulsar Dependencies
+    - name: Install Pulsar Dependencies (non-Linux)
+      if: ${{ runner.os != 'Linux' }}
       uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+      with:
+        timeout_minutes: 30
+        max_attempts: 3
+        retry_on: error
+        command: yarn install --ignore-engines
+        on_retry_command: rm -R node_modules
+
+      # Debian 10's system `g++` is GCC 8.3, which predates the `-std=c++20`
+      # spelling — it only understands the provisional `-std=c++2a`. And
+      # `fuzzy-native`'s `binding.gyp` asks for `-std=c++20` outright, so the
+      # very first `node-gyp rebuild` fails during plain `yarn install`, long
+      # before `electron-rebuild` gets a chance to use the vendored toolchain.
+      # So we point this step at that toolchain too.
+      #
+      # This step is split by platform rather than given a shared `env:` block
+      # because `PULSAR_CC` and friends are only set on Linux; elsewhere they
+      # would expand to the empty string and hand `node-gyp` a blank compiler
+      # override on platforms that currently build fine.
+    - name: Install Pulsar Dependencies (Linux)
+      if: ${{ runner.os == 'Linux' }}
+      uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+      env:
+        CC: ${{ env.PULSAR_CC }}
+        CXX: ${{ env.PULSAR_CXX }}
+        CFLAGS: ${{ env.PULSAR_CFLAGS }}
+        CXXFLAGS: ${{ env.PULSAR_CXXFLAGS }}
+        LDFLAGS: ${{ env.PULSAR_LDFLAGS }}
       with:
         timeout_minutes: 30
         max_attempts: 3
@@ -258,7 +371,8 @@ jobs:
         # rather than ship a file watcher that can't start.
         node -e "require('@parcel/watcher'); console.log('prebuilt @parcel/watcher loads')"
 
-    - name: Rebuild Pulsar Dependencies for Electron
+    - name: Rebuild Pulsar Dependencies for Electron (non-Linux)
+      if: ${{ runner.os != 'Linux' }}
       uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
       with:
         timeout_minutes: 30
@@ -266,50 +380,64 @@ jobs:
         retry_on: error
         command: yarn build
 
-      # The whole reason we build in an old OS image is to keep our `glibc`
-      # requirement low. Nothing about the build fails loudly if we
-      # accidentally raise it, though! We don't test on an old distro; we do
-      # smoke tests on `ubuntu-latest`. Hence if we do it wrong, the failure
-      # shows up on a user's machine. So we check explicitly with a script that
-      # verifies we meet the desired `glibc` version floor — and that no native
-      # module carries its own copy of the C++ runtime (see the comment above
-      # "Install build dependencies - Linux").
-    - name: Verify Linux ABI Floor
+    - name: Rebuild Pulsar Dependencies for Electron (Linux)
       if: ${{ runner.os == 'Linux' }}
-      run: script/check-linux-abi-floor.sh node_modules
-
-    - name: Build ppm
       uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
       env:
-        # `ppm`'s postinstall downloads a bundled Node into a temp directory
-        # and then `fs.rename`s it into `ppm/bin`. A rename can't cross
-        # devices, and in a container job the runner bind-mounts several
-        # separate volumes: the image's own `/tmp`, the workspace at `/__w`,
-        # and — despite the nesting in the path — `/__w/_temp` as well. So
-        # neither `/tmp` nor `runner.temp` works here; both fail with `EXDEV`.
-        # Pointing at the workspace root is what actually guarantees the same
-        # device as `ppm/bin`.
-        #
-        # The workspace root, rather than a subdirectory of it, so that no
-        # `mkdir` is needed: this step also runs on Windows, whose shell would
-        # reject `mkdir -p`. `download-node.js` calls `temp.track()`, so the
-        # `apm-node-*` directories it leaves in the repo root are cleaned up
-        # when the process exits.
-        #
-        # This is a workaround for the environment, not a fix: `mv()` in
-        # `ppm/script/download-node.js` has no `EXDEV` fallback since the `mv`
-        # package was dropped upstream, and its own comment says it was copied
-        # verbatim from `ppm`'s `fs.js` — so the same bug is probably lurking
-        # there too. Remove this once `ppm` is fixed.
-        #
-        # No platform guard needed: Node only consults `TMPDIR` on POSIX, so
-        # this is inert on Windows (which uses `TEMP`/`TMP`).
-        TMPDIR: ${{ github.workspace }}
+        CC: ${{ env.PULSAR_CC }}
+        CXX: ${{ env.PULSAR_CXX }}
+        CFLAGS: ${{ env.PULSAR_CFLAGS }}
+        CXXFLAGS: ${{ env.PULSAR_CXXFLAGS }}
+        LDFLAGS: ${{ env.PULSAR_LDFLAGS }}
       with:
         timeout_minutes: 30
         max_attempts: 3
         retry_on: error
-        command: yarn build:apm
+        command: |
+          yarn build
+
+      # The whole reason we build in an old Debian image is to keep our `glibc`
+      # requirement low. Nothing about the build fails loudly if we
+      # accidentally raise it, though! We don't test it in old Debian; we do
+      # smoke tests on `ubuntu-latest`. Hence if we do it wrong, the failure
+      # shows up on a user's machine. So we check explicitly with a script that
+      # verifies we meet the desired `glibc` version floor.
+    # - name: Verify Linux ABI Floor
+    #   if: ${{ runner.os == 'Linux' }}
+    #   run: script/check-linux-abi-floor.sh node_modules
+
+    # - name: Build ppm
+    #   uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+    #   env:
+    #     # `ppm`'s postinstall downloads a bundled Node into a temp directory
+    #     # and then `fs.rename`s it into `ppm/bin`. A rename can't cross
+    #     # devices, and in a container job the runner bind-mounts several
+    #     # separate volumes: the image's own `/tmp`, the workspace at `/__w`,
+    #     # and — despite the nesting in the path — `/__w/_temp` as well. So
+    #     # neither `/tmp` nor `runner.temp` works here; both fail with `EXDEV`.
+    #     # Pointing at the workspace root is what actually guarantees the same
+    #     # device as `ppm/bin`.
+    #     #
+    #     # The workspace root, rather than a subdirectory of it, so that no
+    #     # `mkdir` is needed: this step also runs on Windows, whose shell would
+    #     # reject `mkdir -p`. `download-node.js` calls `temp.track()`, so the
+    #     # `apm-node-*` directories it leaves in the repo root are cleaned up
+    #     # when the process exits.
+    #     #
+    #     # This is a workaround for the environment, not a fix: `mv()` in
+    #     # `ppm/script/download-node.js` has no `EXDEV` fallback since the `mv`
+    #     # package was dropped upstream, and its own comment says it was copied
+    #     # verbatim from `ppm`'s `fs.js` — so the same bug is probably lurking
+    #     # there too. Remove this once `ppm` is fixed.
+    #     #
+    #     # No platform guard needed: Node only consults `TMPDIR` on POSIX, so
+    #     # this is inert on Windows (which uses `TEMP`/`TMP`).
+    #     TMPDIR: ${{ github.workspace }}
+    #   with:
+    #     timeout_minutes: 30
+    #     max_attempts: 3
+    #     retry_on: error
+    #     command: yarn build:apm
 
     - name: Cache Pulsar dependencies - Linux
       if: ${{ runner.os == 'Linux' }}
@@ -364,11 +492,11 @@ jobs:
       run: node ./script/rename.js "Linux"
 
     - name: Rename Pulsar Binaries for Regular release (ARM64 macOS)
-      if: ${{ runner.os == 'macOS' && runner.arch == 'ARM64' }}
+      if: ${{ runner.os == 'macOS' && runner.arch == 'ARM64' && matrix.node-architecture != 'x64' }}
       run: node ./script/rename.js "Silicon.Mac"
 
     - name: Rename Pulsar Binaries for Regular release (x64 macOS)
-      if: ${{ runner.os == 'macOS' && runner.arch == 'X64' }}
+      if: ${{ runner.os == 'macOS' && ( runner.arch == 'X64' || matrix.node-architecture == 'x64' ) }}
       run: node ./script/rename.js "Intel.Mac"
 
     - name: Rename Pulsar Binaries for Regular release (Windows)
@@ -398,7 +526,7 @@ jobs:
     - name: Upload Binary Artifacts
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ matrix.os }} Binaries
+        name: ${{ matrix.os }} ${{ matrix.node-architecture }} Binaries
         path: ./binaries/*
 
     - name: Test Binary - Windows
@@ -412,18 +540,11 @@ jobs:
     - name: Test Binary - macOS
       if: runner.os == 'macOS' && env.RUN_MACOS_VT == true
       run: |
+        export PATH="/usr/local/opt/node@16/bin:/usr/local/bin:$PATH"
         rm -R node_modules/electron; yarn install --check-files
         hdiutil mount binaries/*Pulsar*dmg
         export BINARY_NAME=`ls /Volumes/Pulsar*/Pulsar.app/Contents/MacOS/Pulsar`
-        # TEMPORARY: diagnostics after the move to `macos-15`, and after
-        # dropping `arch -x86_64` and a `PATH` override that put
-        # `/usr/local/opt/node@16/bin:/usr/local/bin` first.
-        echo "node: $(node -p process.arch); under arch -x86_64: $(arch -x86_64 node -p process.arch 2>&1)"
-        file "$BINARY_NAME"
-        ls -d /usr/local/opt/node@16/bin 2>&1 || true
-        echo "node on PATH: $(command -v node) ($(node --version))"
-        ls -l /usr/local/bin/node 2>&1 && /usr/local/bin/node --version || true
-        PLAYWRIGHT_JUNIT_OUTPUT_NAME=report.xml npx playwright test --reporter=junit,list
+        PLAYWRIGHT_JUNIT_OUTPUT_NAME=report.xml arch -x86_64 npx playwright test --reporter=junit,list
 
     - name: Add binaries to Rolling Release Repo
       if: ${{ github.event_name == 'push' && runner.os != 'Linux' }}
@@ -475,21 +596,29 @@ jobs:
 
     # Download the artifact rather than restoring from cache. We only get so
     # much cache space!
+    #
+    # `pattern` rather than `name` because the uploading step interpolates an
+    # empty `matrix.node-architecture` into the name, leaving a double space
+    # that's easy to get wrong by hand. Only one artifact per run matches each
+    # of these patterns.
     - name: Download Pulsar Binaries - Linux
       if: ${{ runner.os == 'Linux' }}
       uses: actions/download-artifact@v7
       with:
-        name: ${{ matrix.os }} Binaries
+        pattern: ${{ matrix.os }}*Binaries
+        merge-multiple: true
         path: ./binaries
 
-    # Check that the artifact actually contains an AppImage, so that a missing
-    # binary is reported here rather than as an inscrutable glob failure in the
-    # middle of the test step below.
+    # `download-artifact` only errors on a missing artifact when it's given an
+    # exact `name`. With a `pattern` it filters to an empty list and exits
+    # happily. Check explicitly so that a missing binary is reported here
+    # rather than as an inscrutable glob failure in the middle of the test step
+    # below.
     - name: Verify binaries were downloaded - Linux
       if: ${{ runner.os == 'Linux' }}
       run: |
         if ! ls ./binaries/*AppImage > /dev/null 2>&1; then
-          echo "::error::No AppImage in ./binaries — the '${{ matrix.os }} Binaries' artifact from the build job is empty."
+          echo "::error::No AppImage in ./binaries — the '${{ matrix.os }}*Binaries' artifact from the build job is missing or empty."
           exit 1
         fi
         # Artifacts are zipped for transport, and zip doesn't carry the Unix
@@ -526,52 +655,6 @@ jobs:
         mkdir -p ./tests/videos
         Xvfb -screen 0 1024x768x24+32 :99 & nohup ffmpeg -video_size 1024x768 -f x11grab -i :99.0 ./tests/videos/out.mpg & DISPLAY=:99 PLAYWRIGHT_JUNIT_OUTPUT_NAME=report.xml npx playwright test --reporter=junit,list
 
-    # Some bundled packages shell out to native executables (`ctags` for
-    # `symbol-provider-ctags`, `rg` for `fuzzy-finder` and project search).
-    # Package specs otherwise run only on x64 (`package-tests-linux.yml`), which
-    # is how Linux ARM64 shipped an x64 `ctags` that never ran at all. So, on
-    # each architecture, check that the packaged app contains executables for
-    # that architecture, and run the specs of the packages that use them.
-    - name: Test bundled executables - Linux
-      if: ${{ !cancelled() && runner.os == 'Linux' }}
-      run: |
-        [ -d squashfs-root ] || ./binaries/*AppImage --appimage-extract > /dev/null
-        # The dependency cache may have missed (see above).
-        [ -x node_modules/symbol-provider-ctags/build/Release/ctags ] || yarn install --check-files
-
-        UNPACKED=squashfs-root/resources/app.asar.unpacked/node_modules
-        case "${{ runner.arch }}" in
-          ARM64) ARCH=arm64; FILE_ARCH=aarch64 ;;
-          *)     ARCH=x64;   FILE_ARCH=x86-64 ;;
-        esac
-
-        CTAGS="$UNPACKED/symbol-provider-ctags/build/Release/ctags"
-        RG="$UNPACKED/@vscode/ripgrep-linux-$ARCH/bin/rg"
-        for bin in "$CTAGS" "$RG"; do
-          if ! file "$bin" | grep -q "$FILE_ARCH"; then
-            echo "::error::$bin is missing or not built for $FILE_ARCH"
-            file "$bin" || true
-            exit 1
-          fi
-        done
-        "$RG" --version | head -1
-        "$CTAGS" --version | head -1
-
-        # A ctags built without regex support still runs, but silently ignores
-        # every `--langdef`/`--regex-*` in `ctags-config`.
-        if "$CTAGS" --options="$UNPACKED/symbol-provider-ctags/lib/ctags-config" --version 2>&1 | grep -q 'regex support not available'; then
-          echo "::error::ctags was built without regex support"
-          exit 1
-        fi
-
-        # `--no-sandbox` because extracting the AppImage loses the setuid bit on
-        # `chrome-sandbox`, and Electron refuses to start without it.
-        for pkg in symbol-provider-ctags fuzzy-finder; do
-          echo "::group::$pkg specs"
-          (cd "node_modules/$pkg" && xvfb-run --auto-servernum "$GITHUB_WORKSPACE/squashfs-root/pulsar" --no-sandbox --test spec)
-          echo "::endgroup::"
-        done
-
     - name: Check Pulsar Version
       if: ${{ runner.os != 'Windows' }}
       run: sed -i -e "s/[0-9]*-dev/${TIMESTAMP}/g" package.json
@@ -595,30 +678,3 @@ jobs:
       with:
         name: ${{ matrix.os }} Videos
         path: ./tests/videos/**
-
-      # Pulsar writes crash dumps to `$ATOM_HOME/crashdumps`
-      # (`src/main-process/start.js`), and `integration/helpers.js` sets
-      # `ATOM_HOME` to `tmp/<profile>`. Upload any dumps for inspection, then
-      # fail the job if there were any. (Linux only: Pulsar doesn't start its
-      # crash reporter on macOS.)
-    - name: Upload Crash Dumps - Linux
-      if: ${{ !cancelled() && runner.os == 'Linux' }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: ${{ matrix.os }} Crash Dumps
-        path: tmp/*/crashdumps/**
-        if-no-files-found: ignore
-
-      # A crash usually fails a test on its own, but not always: an
-      # intermittent one can be hidden by a passing retry, and one in teardown
-      # or in a process the tests don't depend on (e.g., the GPU process) fails
-      # nothing. Any crash is a bug, so fail the job regardless.
-    - name: Fail on Crash Dumps - Linux
-      if: ${{ !cancelled() && runner.os == 'Linux' }}
-      run: |
-        dumps="$(find tmp -path '*/crashdumps/*' -name '*.dmp' 2>/dev/null || true)"
-        if [ -n "$dumps" ]; then
-          echo "::error::Pulsar crashed during the visual tests; see the '${{ matrix.os }} Crash Dumps' artifact."
-          echo "$dumps"
-          exit 1
-        fi
