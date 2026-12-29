@@ -17,7 +17,6 @@ const HALF_WIDTH_CHARACTER = 'ﾊ';
 const KOREAN_CHARACTER = '세';
 const NBSP_CHARACTER = '\u00a0';
 const ZERO_WIDTH_NBSP_CHARACTER = '\ufeff';
-const EMPTY_INLAY_DECORATIONS = [];
 const MOUSE_DRAG_AUTOSCROLL_MARGIN = 40;
 const CURSOR_BLINK_RESUME_DELAY = 300;
 const CURSOR_BLINK_PERIOD = 800;
@@ -173,7 +172,6 @@ module.exports = class TextEditorComponent {
     this.inlayResizeObserver = new ResizeObserver(
       this.didResizeInlayDecorations.bind(this)
     );
-    this.extraInlayDecorationsByRow = new Map();
     this.lineComponentsByScreenLineId = new Map();
     this.overlayComponents = new Set();
     this.shouldRenderDummyScrollbars = true;
@@ -213,7 +211,7 @@ module.exports = class TextEditorComponent {
       customGutter: new Map(),
       blocks: new Map(),
       text: [],
-      inlays: []
+      inlays: new Map()
     };
     this.decorationsToMeasure = {
       highlights: [],
@@ -731,10 +729,7 @@ module.exports = class TextEditorComponent {
               tileStartRow - startRow,
               tileEndRow - startRow
             ),
-            inlayDecorations: this.decorationsToRender.inlays.slice(
-              tileStartRow - startRow,
-              tileEndRow - startRow
-            ),
+            inlayDecorations: this.decorationsToRender.inlays,
             blockDecorations: this.decorationsToRender.blocks.get(tileStartRow),
             displayLayer: this.props.model.displayLayer,
             nodePool: this.lineNodesPool,
@@ -754,7 +749,7 @@ module.exports = class TextEditorComponent {
               offScreen: true,
               screenLine,
               screenRow,
-              inlayDecorations: this.extraInlayDecorationsByRow.get(screenRow),
+              inlayDecorations: this.decorationsToRender.inlays,
               displayLayer: this.props.model.displayLayer,
               nodePool: this.lineNodesPool,
               inlayResizeObserver: this.inlayResizeObserver,
@@ -1001,12 +996,13 @@ module.exports = class TextEditorComponent {
 
   queryExtraScreenLinesToRender() {
     this.extraRenderedScreenLines.clear();
-    this.extraInlayDecorationsByRow.clear();
     this.linesToMeasure.forEach((screenLine, row) => {
       if (row < this.getRenderedStartRow() || row >= this.getRenderedEndRow()) {
         this.extraRenderedScreenLines.set(row, screenLine);
-        const inlays = this.queryInlayDecorationsForRow(row);
-        if (inlays) this.extraInlayDecorationsByRow.set(row, inlays);
+        this.decorationsToRender.inlays.set(
+          row,
+          this.queryInlayDecorationsForRow(row)
+        );
       }
     });
   }
@@ -1015,7 +1011,7 @@ module.exports = class TextEditorComponent {
   // the rendered range, so off-screen lines rendered only for measurement
   // have the same horizontal layout as they would when on screen.
   queryInlayDecorationsForRow(row) {
-    let inlays = null;
+    const inlays = [];
     const decorationsByMarker = this.props.model.decorationManager.decorationPropertiesByMarkerForScreenRowRange(
       row,
       row + 1
@@ -1026,14 +1022,10 @@ module.exports = class TextEditorComponent {
         const decoration = decorations[i];
         if (!Decoration.isType(decoration, 'inlay')) continue;
         const inlay = this.buildInlayToRender(decoration, screenRange);
-        if (inlay && inlay.row === row) {
-          if (!inlays) inlays = [];
-          inlays.push(inlay);
-        }
+        if (inlay && inlay.row === row) inlays.push(inlay);
       }
     });
-    if (inlays) inlays.sort(compareInlays);
-    return inlays;
+    return inlays.sort(compareInlays);
   }
 
   queryLineNumbersToRender() {
@@ -1142,7 +1134,10 @@ module.exports = class TextEditorComponent {
     this.decorationsToRender.customGutter.clear();
     this.decorationsToRender.blocks = new Map();
     this.decorationsToRender.text = [];
-    this.decorationsToRender.inlays = [];
+    this.decorationsToRender.inlays = new Map();
+    for ( let row = this.getRenderedStartRow(); row < this.getRenderedEndRow(); row++ ) {
+      this.decorationsToRender.inlays.set(row, []);
+    }
     this.decorationsToMeasure.highlights.length = 0;
     this.decorationsToMeasure.cursors.clear();
     this.textDecorationsByMarker.clear();
@@ -1170,10 +1165,14 @@ module.exports = class TextEditorComponent {
 
     this.populateTextDecorationsToRender();
 
-    const { inlays } = this.decorationsToRender;
-    for (let i = 0; i < inlays.length; i++) {
-      if (inlays[i]) inlays[i].sort(compareInlays);
-    }
+    this.decorationsToRender.blocks.forEach(decorationsByScreenLine => {
+      decorationsByScreenLine.forEach(decorations =>
+        decorations.sort(compareByOrder)
+      );
+    });
+    this.decorationsToRender.inlays.forEach(inlays =>
+      inlays.sort(compareInlays)
+    );
   }
 
   addDecorationToRender(type, decoration, marker, screenRange, reversed) {
@@ -1438,12 +1437,6 @@ module.exports = class TextEditorComponent {
       decorationsByScreenLine.set(screenLine.id, decorations);
     }
     decorations.push(decoration);
-
-    // Order block decorations by increasing values of their "order" property. Break ties with "id", which mirrors
-    // their creation sequence.
-    decorations.sort((a, b) =>
-      a.order !== b.order ? a.order - b.order : a.id - b.id
-    );
   }
 
   addTextDecorationToRender(decoration, screenRange, marker) {
@@ -1489,17 +1482,8 @@ module.exports = class TextEditorComponent {
   addInlayDecorationToRender(decoration, screenRange) {
     const inlay = this.buildInlayToRender(decoration, screenRange);
     if (!inlay) return;
-    const { row } = inlay;
-    if (row < this.getRenderedStartRow() || row >= this.getRenderedEndRow())
-      return;
-
-    const index = row - this.getRenderedStartRow();
-    let inlaysForRow = this.decorationsToRender.inlays[index];
-    if (!inlaysForRow) {
-      inlaysForRow = [];
-      this.decorationsToRender.inlays[index] = inlaysForRow;
-    }
-    inlaysForRow.push(inlay);
+    const inlaysForRow = this.decorationsToRender.inlays.get(inlay.row);
+    if (inlaysForRow) inlaysForRow.push(inlay);
   }
 
   populateTextDecorationsToRender() {
@@ -4713,7 +4697,7 @@ class LinesTileComponent {
         screenRow: tileStartRow + i,
         lineDecoration: lineDecorations[i],
         textDecorations: textDecorations[i],
-        inlayDecorations: inlayDecorations ? inlayDecorations[i] : null,
+        inlayDecorations,
         displayLayer,
         nodePool,
         inlayResizeObserver,
@@ -4760,9 +4744,7 @@ class LinesTileComponent {
           screenRow: tileStartRow + newScreenLineIndex,
           lineDecoration: lineDecorations[newScreenLineIndex],
           textDecorations: textDecorations[newScreenLineIndex],
-          inlayDecorations: inlayDecorations
-            ? inlayDecorations[newScreenLineIndex]
-            : null,
+          inlayDecorations,
           displayLayer,
           nodePool,
           inlayResizeObserver,
@@ -4785,9 +4767,7 @@ class LinesTileComponent {
           screenRow: tileStartRow + newScreenLineIndex,
           lineDecoration: lineDecorations[newScreenLineIndex],
           textDecorations: textDecorations[newScreenLineIndex],
-          inlayDecorations: inlayDecorations
-            ? inlayDecorations[newScreenLineIndex]
-            : null
+          inlayDecorations
         });
 
         oldScreenLineIndex++;
@@ -4812,9 +4792,7 @@ class LinesTileComponent {
               screenRow: tileStartRow + newScreenLineIndex,
               lineDecoration: lineDecorations[newScreenLineIndex],
               textDecorations: textDecorations[newScreenLineIndex],
-              inlayDecorations: inlayDecorations
-                ? inlayDecorations[newScreenLineIndex]
-                : null,
+              inlayDecorations,
               displayLayer,
               nodePool,
               inlayResizeObserver,
@@ -4857,9 +4835,7 @@ class LinesTileComponent {
             screenRow: tileStartRow + newScreenLineIndex,
             lineDecoration: lineDecorations[newScreenLineIndex],
             textDecorations: textDecorations[newScreenLineIndex],
-            inlayDecorations: inlayDecorations
-              ? inlayDecorations[newScreenLineIndex]
-              : null,
+            inlayDecorations,
             displayLayer,
             nodePool,
             inlayResizeObserver,
@@ -5025,15 +5001,11 @@ class LinesTileComponent {
         return true;
     }
 
-    const oldInlayDecorations = oldProps.inlayDecorations || [];
-    const newInlayDecorations = newProps.inlayDecorations || [];
-    if (oldInlayDecorations.length !== newInlayDecorations.length)
-      return true;
-    for (let i = 0; i < oldInlayDecorations.length; i++) {
+    for (let row = newProps.tileStartRow; row < newProps.tileEndRow; row++) {
       if (
         !inlayDecorationsEqual(
-          oldInlayDecorations[i],
-          newInlayDecorations[i]
+          oldProps.inlayDecorations.get(row),
+          newProps.inlayDecorations.get(row)
         )
       )
         return true;
@@ -5049,10 +5021,12 @@ class LineComponent {
       nodePool,
       screenRow,
       screenLine,
+      inlayDecorations,
       lineComponentsByScreenLineId,
       offScreen
     } = props;
     this.props = props;
+    this.inlays = inlayDecorations.get(screenRow);
     this.element = nodePool.getElement('DIV', this.buildClassName(), null);
     this.element.dataset.screenRow = screenRow;
     this.textNodes = [];
@@ -5087,14 +5061,15 @@ class LineComponent {
       this.props.textDecorations,
       newProps.textDecorations
     );
+    const newInlays = newProps.inlayDecorations.get(newProps.screenRow);
     const inlayDecorationsChanged = !inlayDecorationsEqual(
-      this.props.inlayDecorations,
-      newProps.inlayDecorations
+      this.inlays,
+      newInlays
     );
 
     if (textDecorationsChanged || inlayDecorationsChanged) {
       this.props.textDecorations = newProps.textDecorations;
-      this.props.inlayDecorations = newProps.inlayDecorations;
+      this.inlays = newInlays;
       this.detachInlayItems();
       // Remove all children, not just the root span: `appendContents` can
       // also append nodes directly to the line element (the placeholder on
@@ -5121,20 +5096,11 @@ class LineComponent {
       lineComponentsByScreenLineId.delete(screenLine.id);
     }
 
-    // Pull inlay items out before the element (and everything still nested
-    // in it) is handed back to the node pool, so a package's widget never
-    // gets recycled as a plain DOM node.
     this.detachInlayItems();
     this.element.remove();
     nodePool.release(this.element);
   }
 
-  // Stops observing every inlay item this line rendered, and removes each
-  // one from its wrapper if it's still there. An item can already be gone
-  // from its wrapper by the time this runs, e.g. when the same update cycle
-  // moved it into a replacement LineComponent for the same screen line;
-  // `wrapper.appendChild` in that other line's appendContents() already
-  // reparented it, so there is nothing left to detach here.
   detachInlayItems() {
     if (this.inlayWrappers.length === 0) return;
 
@@ -5153,12 +5119,11 @@ class LineComponent {
       displayLayer,
       nodePool,
       screenLine,
-      textDecorations,
-      inlayDecorations
+      textDecorations
     } = this.props;
+    const { inlays } = this;
 
     this.textNodes.length = 0;
-    const inlays = inlayDecorations || EMPTY_INLAY_DECORATIONS;
 
     const { lineText, tags } = screenLine;
 
@@ -5998,22 +5963,17 @@ function rectRelativeToOrigin(rect, origin) {
   };
 }
 
+function compareByOrder(a, b) {
+  return a.order !== b.order ? a.order - b.order : a.id - b.id;
+}
 
-// Orders inlays at the same screen row: by column, then before-inlays
-// before after-inlays, then by "order", breaking ties with "id" (creation
-// order), mirroring how block decorations at the same row are ordered.
 function compareInlays(a, b) {
   if (a.column !== b.column) return a.column - b.column;
   if (a.after !== b.after) return a.after ? 1 : -1;
-  const aOrder = a.order == null ? Infinity : a.order;
-  const bOrder = b.order == null ? Infinity : b.order;
-  if (aOrder !== bOrder) return aOrder - bOrder;
-  return a.id - b.id;
+  return compareByOrder(a, b);
 }
 
 function inlayDecorationsEqual(oldInlays, newInlays) {
-  if (!oldInlays && !newInlays) return true;
-  if (!oldInlays || !newInlays) return false;
   if (oldInlays.length !== newInlays.length) return false;
   for (let i = 0; i < oldInlays.length; i++) {
     const a = oldInlays[i];
