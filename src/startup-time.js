@@ -9,7 +9,7 @@ module.exports = {
   },
   addMarker(label, dateTime) {
     const t = dateTime ?? Date.now();
-    performance.mark(label, { startTime: t - performance.timeOrigin });
+    performance.mark(label, { startTime: Math.max(0, t - performance.timeOrigin) });
     if (!startTime) return;
     markers.push({ label, time: t - startTime });
   },
