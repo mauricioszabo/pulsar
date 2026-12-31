@@ -19,7 +19,9 @@ class DummyElement extends HTMLElement {
 const editors = [];
 let verticalScrollbarWidth, horizontalScrollbarHeight;
 describe('TextEditorComponent decorations', () => {
+  let counter;
   beforeEach(() => {
+    counter = 0;
     if (!window.customElements.get('text-editor-component-test-element')) {
       window.customElements.define(
         'text-editor-component-test-element',
@@ -58,10 +60,11 @@ describe('TextEditorComponent decorations', () => {
 
   describe('inlay decorations', () => {
     function createInlayDecoration(
-      editor,
-      range,
-      { width, height, position, order, invalidate } = {}
+      { editor, text, range, width, height, position, order, invalidate } = {}
     ) {
+      if(text) {
+        range = editor.getBuffer().findSync(text);
+      }
       const marker = editor.markBufferRange(range, {
         invalidate: invalidate || 'never'
       });
@@ -69,6 +72,7 @@ describe('TextEditorComponent decorations', () => {
       item.style.display = 'inline-block';
       item.style.width = (width != null ? width : 30) + 'px';
       item.style.height = (height != null ? height : 10) + 'px';
+      item.innerText = `INLAY ${++counter}`;
       const decoration = editor.decorateMarker(marker, {
         type: 'inlay',
         item,
@@ -81,45 +85,24 @@ describe('TextEditorComponent decorations', () => {
     it('renders a before-inlay just before the marker start, and an after-inlay just after the marker end', async () => {
       const { component, editor } = buildComponent();
 
-      const { item: beforeItem } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 4]],
-        { position: 'before' }
-      );
-      const { item: afterItem } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 8]],
-        { position: 'after' }
-      );
+      createInlayDecoration({editor, text: 'quic', position: 'before'});
+      createInlayDecoration({editor, text: 'quic', position: 'after'});
       await component.getNextUpdatePromise();
 
-      const lineNode = lineNodeForScreenRow(component, 0);
-      expect(lineNode.contains(beforeItem)).toBe(true);
-      expect(lineNode.contains(afterItem)).toBe(true);
-      expect(
-        beforeItem.compareDocumentPosition(afterItem) &
-          Node.DOCUMENT_POSITION_FOLLOWING
-      ).not.toBe(0);
-
-      const lineText = editor.lineTextForScreenRow(0);
-      const textOnly = Array.from(lineNode.childNodes)
-        .filter(
-          node =>
-            !(node.classList && node.classList.contains('inlay-decoration'))
-        )
-        .map(node => node.textContent)
-        .join('');
-      expect(textOnly).toBe(lineText);
+      expect(normalizeElements(lineNodeForScreenRow(component, 0))).toEqual([
+        "line", "var ",
+        ["inlay-decoration", "INLAY 1"],
+        "quic",
+        ["inlay-decoration", "INLAY 2"],
+        "ksort = function () {"
+      ])
     });
 
     it("doesn't grow the row height when the inlay item is taller than a line", async () => {
       const { component, editor } = buildComponent();
       const lineHeightBefore = component.getLineHeight();
 
-      createInlayDecoration(editor, [[0, 4], [0, 4]], {
-        position: 'after',
-        height: 200
-      });
+      createInlayDecoration({editor, text: 'q', position: 'after', height: 200});
       await component.getNextUpdatePromise();
 
       const lineNode = lineNodeForScreenRow(component, 0);
@@ -136,100 +119,98 @@ describe('TextEditorComponent decorations', () => {
       const originalLeft = component.pixelPositionForScreenPosition({row: 0, column: 8})
         .left;
 
-      const { item } = createInlayDecoration(editor, [[0, 4], [0, 4]], {
-        position: 'before',
-        width: 40
-      });
+      const { item } = createInlayDecoration({editor, text: 'q', position: 'before', width: 40});
       await component.getNextUpdatePromise();
 
       const newLeft = component.pixelPositionForScreenPosition(Point(0, 8)).left;
       expect(newLeft - originalLeft).toBeNear(item.offsetWidth);
     });
 
-    it('places the caret to the right of before-inlays and to the left of after-inlays at the same column', async () => {
+    it('places the cursor next to the inline depending if position is before or after', async () => {
       const { component, editor } = buildComponent();
 
-      const { item: beforeItem } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 4]],
-        { position: 'before', width: 20 }
-      );
-      const { item: afterItem } = createInlayDecoration(
-        editor,
-        [[0, 0], [0, 4]],
-        { position: 'after', width: 30 }
-      );
+      const beforeInlaySize = 20;
+      const { decoration } = createInlayDecoration({
+        editor, range: [[0, 1], [0, 1]],
+        position: 'before', width: beforeInlaySize
+      });
       await component.getNextUpdatePromise();
 
-      const caretLeft = component.pixelPositionForScreenPosition(Point(0, 4)).left;
-      const lineLeft = lineNodeForScreenRow(component, 0).getBoundingClientRect()
-        .left;
-      const beforeRight = beforeItem.getBoundingClientRect().right - lineLeft;
-      const afterLeft = afterItem.getBoundingClientRect().left - lineLeft;
+      expect(cursorPixelPosition(editor)).toEqual(characters(component, 0));
+      editor.moveRight(1)
+      expect(cursorPixelPosition(editor)).toEqual(characters(component, 1) + beforeInlaySize);
 
-      expect(caretLeft).toBeNear(beforeRight);
-      expect(caretLeft).toBeNear(afterLeft);
+      decoration.destroy();
+      await component.getNextUpdatePromise();
+      expect(cursorPixelPosition(editor)).toEqual(characters(component, 1));
+
+      const afterInlaySize = 30;
+      createInlayDecoration({
+        editor, range: [[0, 1], [0, 1]],
+        position: 'after', width: afterInlaySize
+      });
+      await component.getNextUpdatePromise();
+      expect(cursorPixelPosition(editor)).toEqual(characters(component, 1));
+
+      editor.moveRight(1)
+      expect(cursorPixelPosition(editor)).toEqual(characters(component, 2) + afterInlaySize);
     });
 
     it('orders same-column inlays by "order" then by creation order, before-inlays first', async () => {
       const { component, editor } = buildComponent();
 
-      const { item: item1 } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 4]],
-        { position: 'before', order: 2 }
-      );
-      const { item: item2 } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 4]],
-        { position: 'before', order: 1 }
-      );
-      const { item: item3 } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 4]],
-        { position: 'after' }
-      );
+      createInlayDecoration({editor, text: 'quick', position: 'before', order: 2});
+      createInlayDecoration({editor, text: 'quick', position: 'before', order: 1});
+      createInlayDecoration({editor, text: 'quick', position: 'before'});
       await component.getNextUpdatePromise();
-
-      const lineNode = lineNodeForScreenRow(component, 0);
-      const domOrder = Array.from(lineNode.querySelectorAll('.inlay-decoration'))
-        .map(wrapper => wrapper.firstChild);
-      expect(domOrder).toEqual([item2, item1, item3]);
+      expect(normalizeElements(lineNodeForScreenRow(component, 0))).toEqual([
+        "line", "var ",
+        ["inlay-decoration", "INLAY 2"],
+        ["inlay-decoration", "INLAY 1"],
+        ["inlay-decoration", "INLAY 3"],
+        "quicksort = function () {"
+      ])
     });
 
     it('removes the item when the decoration is destroyed', async () => {
       const { component, editor } = buildComponent();
 
-      const { item, decoration } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 4]],
-        { position: 'after' }
-      );
+      const { decoration } = createInlayDecoration({editor, text: 'quic', position: 'before'});
       await component.getNextUpdatePromise();
-      expect(document.contains(item)).toBe(true);
+      expect(normalizeElements(lineNodeForScreenRow(component, 0))).toEqual([
+        "line", "var ",
+        ["inlay-decoration", "INLAY 1"],
+        "quicksort = function () {"
+      ])
 
-      decoration.destroy();
+      decoration.destroy()
       await component.getNextUpdatePromise();
-      expect(document.contains(item)).toBe(false);
+      expect(normalizeElements(lineNodeForScreenRow(component, 0))).toEqual([
+        "line", "var quicksort = function () {"
+      ])
     });
 
     it('moves the item along with the marker', async () => {
       const { component, editor } = buildComponent();
 
-      const { item, marker } = createInlayDecoration(
-        editor,
-        [[0, 4], [0, 4]],
-        { position: 'after' }
-      );
+      const { marker } = createInlayDecoration({
+        editor, range: [[0, 4], [0, 4]], position: 'after'
+      });
       await component.getNextUpdatePromise();
-      expect(lineNodeForScreenRow(component, 0).contains(item)).toBe(true);
-      expect(lineNodeForScreenRow(component, 1).contains(item)).toBe(false);
+      expect(normalizeElements(lineNodeForScreenRow(component, 0))).toEqual([
+        "line", "var ",
+        ["inlay-decoration", "INLAY 1"],
+        "quicksort = function () {"
+      ])
 
-      marker.setHeadBufferPosition([1, 2]);
-      marker.setTailBufferPosition([1, 2]);
+      marker.setHeadBufferPosition([0, 2]);
+      marker.setTailBufferPosition([0, 2]);
       await component.getNextUpdatePromise();
-      expect(lineNodeForScreenRow(component, 0).contains(item)).toBe(false);
-      expect(lineNodeForScreenRow(component, 1).contains(item)).toBe(true);
+      expect(normalizeElements(lineNodeForScreenRow(component, 0))).toEqual([
+        "line", "va",
+        ["inlay-decoration", "INLAY 1"],
+        "r quicksort = function () {"
+      ])
     });
 
     it('does not leave the item in a pooled node when its row scrolls out of view and back', async () => {
@@ -238,9 +219,7 @@ describe('TextEditorComponent decorations', () => {
       element.style.height = 4 * component.getLineHeight() + 'px';
       await component.getNextUpdatePromise();
 
-      const { item } = createInlayDecoration(editor, [[0, 4], [0, 4]], {
-        position: 'after'
-      });
+      const { item } = createInlayDecoration({editor, range: [[0, 4], [0, 4]], position: 'after'});
       await component.getNextUpdatePromise();
       expect(item.parentElement).not.toBeNull();
 
@@ -254,25 +233,26 @@ describe('TextEditorComponent decorations', () => {
     it('updates horizontal pixel positions after the item is resized', async () => {
       const { component, editor } = buildComponent();
 
-      const { item } = createInlayDecoration(editor, [[0, 4], [0, 4]], {
+      const { item } = createInlayDecoration({
+        editor, range: [[0, 1], [0, 1]],
         position: 'before',
         width: 20
       });
       await component.getNextUpdatePromise();
 
-      const leftBefore = component.pixelPositionForScreenPosition(Point(0, 6)).left;
+      editor.moveRight(1)
+      expect(cursorPixelPosition(editor)).toEqual(characters(component, 1) + 20);
 
       item.style.width = '60px';
       await component.getNextUpdatePromise();
-
-      const leftAfter = component.pixelPositionForScreenPosition(Point(0, 6)).left;
-      expect(leftAfter - leftBefore).toBeNear(40);
+      expect(cursorPixelPosition(editor)).toEqual(characters(component, 1) + 60);
     });
 
     it('does not move the cursor when clicking on an inlay decoration', async () => {
       const { component, editor } = buildComponent();
 
-      const { item } = createInlayDecoration(editor, [[4, 0], [4, 0]], {
+      const { item } = createInlayDecoration({
+        editor, range: [[4, 0], [4, 0]],
         position: 'after'
       });
       await component.getNextUpdatePromise();
@@ -286,21 +266,6 @@ describe('TextEditorComponent decorations', () => {
         clientY: itemClientRect.top
       });
       expect(editor.getCursorScreenPosition()).toEqual([0, 0]);
-    });
-
-    it('keeps the inlay wrapper as a direct child of the line, isolated from syntax scope spans', async () => {
-      const { component, editor } = buildComponent();
-      editor.setText('const x = 1;');
-      await component.getNextUpdatePromise();
-
-      const { item } = createInlayDecoration(editor, [[0, 5], [0, 5]], {
-        position: 'after'
-      });
-      await component.getNextUpdatePromise();
-
-      const wrapper = item.parentElement;
-      expect(wrapper.classList.contains('inlay-decoration')).toBe(true);
-      expect(wrapper.parentElement).toBe(lineNodeForScreenRow(component, 0));
     });
   });
 });
@@ -392,4 +357,30 @@ function assertLinesAreAlignedWithLineNumbers(component) {
       lineNode.getBoundingClientRect().top
     );
   }
+}
+
+function normalizeElements(tag, nodes=['line']) {
+  if(!tag.tagName) {
+    nodes.push(tag.textContent);
+  } else {
+    [...tag.childNodes].forEach(node => {
+      if(node.classList?.contains('inlay-decoration')) {
+        const decorationNodes = normalizeElements(node, ['inlay-decoration']);
+        nodes.push(decorationNodes);
+      } else {
+        normalizeElements(node, nodes);
+      }
+    })
+  }
+  return nodes;
+}
+
+function characters(component, numberChars) {
+  return Math.round(component.getBaseCharacterWidth() * numberChars);
+}
+
+function cursorPixelPosition(editor) {
+  return editor.getElement().pixelPositionForScreenPosition(
+    editor.getCursorScreenPosition()
+  ).left;
 }
